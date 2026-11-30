@@ -104,7 +104,7 @@ endif()
 if(NOT EXISTS "${WAML_PACKAGE_ROOT}")
   message(STATUS "Microsoft.Windows.AI.MachineLearning not found at ${WAML_PACKAGE_ROOT}; installing ${MML_WINML_VERSION} into build tree...")
   execute_process(
-    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/install-winml.ps1" -Version ${MML_WINML_VERSION} -OutputDir "${CMAKE_CURRENT_BINARY_DIR}/.nuget/packages"
+    COMMAND powershell -NoProfile -NonInteractive -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/install-winml.ps1" -Version ${MML_WINML_VERSION} -OutputDir "${CMAKE_CURRENT_BINARY_DIR}/.nuget/packages"
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     RESULT_VARIABLE WINML_INSTALL_RES
     OUTPUT_VARIABLE WINML_INSTALL_OUT

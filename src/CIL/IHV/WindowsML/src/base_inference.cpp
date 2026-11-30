@@ -1,4 +1,5 @@
 #include "base_inference.h"
+#include "vendor_id.h"
 
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Foundation.h>
@@ -617,6 +618,7 @@ void BaseInference::DetectWindowsMLDevices(
     std::string type;
     std::string perf;
     uint32_t id;
+    uint32_t vendor_id;
   };
 
   std::vector<DirectMLDevice> directml_devices;
@@ -667,6 +669,7 @@ void BaseInference::DetectWindowsMLDevices(
           directml_device.perf = std::stoi(perf);
           directml_device.type = type;
           directml_device.id = device.Device().DeviceId();
+          directml_device.vendor_id = device.Device().VendorId();
 
           directml_devices.emplace_back(directml_device);
         } catch (const std::exception& e) {
@@ -682,20 +685,12 @@ void BaseInference::DetectWindowsMLDevices(
                 : std::string(device.Device().Vendor());
         if (device_name.empty()) device_name = std::string(device.EpVendor());
 
-        // AMD NPUs (RyzenAI/VitisAI EPs) report the generic name
-        // "NPU Compute Accelerator Device"; prepend the vendor so the
-        // device_vendor="AMD" filter below matches.
-        if ((ep == "RyzenAI" || ep == "VitisAI") &&
-            device_name.find("NPU Compute Accelerator Device") !=
-                std::string::npos)
-          device_name = "AMD " + device_name;
-
         winml_devices.emplace_back(WinMLDevice{
             ep, type, device_name, device.Device().DeviceId(), "", std::nullopt,
             device.Device().Metadata().GetKeyValuePairs().contains("Discrete")
                 ? std::optional<bool>{std::string{device.Device().Metadata().GetValue(
                                           "Discrete")} == "1"}
-                : std::nullopt});
+                : std::nullopt, device.Device().VendorId()});
       }
     }
   }
@@ -721,20 +716,20 @@ void BaseInference::DetectWindowsMLDevices(
 
     if (ep == "NvTensorRtRtx") {
       if (device_type_.empty() || device_type_ == "GPU")
-        winml_devices.emplace_back(WinMLDevice{ep, "GPU", "Nvidia", 1});
+        winml_devices.emplace_back(WinMLDevice{ep, "GPU", "Nvidia", 1, "", std::nullopt, std::nullopt, 0x10de});
     } else if (ep == "OpenVINO") {
       if (device_type_.empty() || device_type_ == "NPU")
-        winml_devices.emplace_back(WinMLDevice{ep, "NPU", "Intel", 0});
+        winml_devices.emplace_back(WinMLDevice{ep, "NPU", "Intel", 0, "", std::nullopt, std::nullopt, 0x8086});
       if (device_type_.empty() || device_type_ == "GPU")
-        winml_devices.emplace_back(WinMLDevice{ep, "GPU", "Intel", 1});
+        winml_devices.emplace_back(WinMLDevice{ep, "GPU", "Intel", 1, "", std::nullopt, std::nullopt, 0x8086});
     } else if (ep == "QNN") {
       if (device_type_.empty() || device_type_ == "NPU")
-        winml_devices.emplace_back(WinMLDevice{ep, "NPU", "Qualcomm", 0});
+        winml_devices.emplace_back(WinMLDevice{ep, "NPU", "Qualcomm", 0, "", std::nullopt, std::nullopt, 0x17cb});
       if (device_type_.empty() || device_type_ == "GPU")
-        winml_devices.emplace_back(WinMLDevice{ep, "GPU", "Qualcomm", 1});
+        winml_devices.emplace_back(WinMLDevice{ep, "GPU", "Qualcomm", 1, "", std::nullopt, std::nullopt, 0x17cb});
     } else if (ep == "RyzenAI") {
       if (device_type_.empty() || device_type_ == "NPU")
-        winml_devices.emplace_back(WinMLDevice{ep, "NPU", "AMD", 0});
+        winml_devices.emplace_back(WinMLDevice{ep, "NPU", "AMD", 0, "", std::nullopt, std::nullopt, 0x1002});
     }
   }
 
@@ -746,7 +741,16 @@ void BaseInference::DetectWindowsMLDevices(
 
   for (const auto& dml_device : directml_devices) {
     winml_devices.emplace_back(WinMLDevice{"DirectML", dml_device.type,
-                                           dml_device.name, dml_device.id});
+                                           dml_device.name, dml_device.id, "",
+                                           std::nullopt, std::nullopt,
+                                           dml_device.vendor_id});
+  }
+
+  for (const auto& device : winml_devices) {
+    std::ostringstream identity;
+    identity << "WindowsML device: EP=" << device.ep << " name='" << device.name
+             << "' vendor_id=0x" << std::hex << device.vendor_id;
+    logger_(cil::LogLevel::kInfo, identity.str());
   }
 
   // Remove duplicates
@@ -767,8 +771,7 @@ void BaseInference::DetectWindowsMLDevices(
     winml_devices.erase(
         std::remove_if(winml_devices.begin(), winml_devices.end(),
                        [&device_vendor](const WinMLDevice& device) {
-                         return LowerCase(device.name).find(device_vendor) ==
-                                std::string::npos;
+                         return !MatchesVendorId(device_vendor, device.vendor_id);
                        }),
         winml_devices.end());
   }

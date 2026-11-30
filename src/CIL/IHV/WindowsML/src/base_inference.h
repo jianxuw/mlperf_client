@@ -41,6 +41,7 @@ class BaseInference : public cil::infer::BaseInferenceCommon {
 
     std::optional<unsigned> directml_device_entry;
     std::optional<bool> is_descrete;
+    uint32_t vendor_id = 0;
   };
 
   std::optional<std::vector<WinMLDevice>> winml_devices_;
