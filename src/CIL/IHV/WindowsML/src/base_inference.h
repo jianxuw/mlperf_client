@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Windows.h>
+#include <memory>
 
 #include "../../IHV.h"  // Include IHV API definitions
 #include "base_inference_common.h"
@@ -11,6 +12,8 @@
 namespace cil {
 namespace IHV {
 namespace infer {
+
+struct DirectEpRegistration;
 
 class BaseInference : public cil::infer::BaseInferenceCommon {
  public:
@@ -28,6 +31,8 @@ class BaseInference : public cil::infer::BaseInferenceCommon {
       Ort::Env& env, const std::vector<std::pair<std::wstring, std::wstring>>&
                          execution_provider_paths);
   void AssignModelForDevices();
+  void ShutdownGenAiIfUnowned();
+  void VerifyDirectEpDependencies();
 
   DeviceListPtr device_enum_;
   std::string default_device_name_;
@@ -55,6 +60,7 @@ class BaseInference : public cil::infer::BaseInferenceCommon {
   const std::string deps_dir_;
 
   std::string plugins_location_;
+  std::shared_ptr<DirectEpRegistration> direct_ep_registration_;
 
   /// Cookie for the per-scenario DLL search-path entry the constructor
   /// optionally adds for the active backend (e.g. tensorrtrtx/). Released

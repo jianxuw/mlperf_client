@@ -84,6 +84,7 @@ void LLMInference::Init(const nlohmann::json& model_config,
       CheckResult(OgaCreateModel(model_folder.string().c_str(), &oga_model_));
 
     if (oga_model_) {
+      VerifyDirectEpDependencies();
       const char* device_type_active = nullptr;
       CheckResult(OgaModelGetDeviceType(oga_model_, &device_type_active));
       std::string device_type_str(device_type_active);
@@ -189,6 +190,7 @@ const std::vector<int32_t>& LLMInference::Run(
       OgaDestroySequences(oga_benchmark_sequences_);
       oga_benchmark_sequences_ = 0;
     }
+    VerifyDirectEpDependencies();
   } catch (const std::exception& e) {
     error_message_ = e.what();
     output_data_.clear();
@@ -199,10 +201,8 @@ const std::vector<int32_t>& LLMInference::Run(
 
 void LLMInference::Deinit() {
   BaseInference::Deinit();
-  if (!initialized_) {
-    error_message_ = "WindowsML->DeInit called before it has been initialized!";
-    return;
-  }
+  // Initialization can fail after allocating a model or generator parameters.
+  // Release every owned handle even when initialization did not complete.
   output_data_.clear();
   error_message_.clear();
 
@@ -234,6 +234,7 @@ void LLMInference::Deinit() {
       std::ofstream genai_config_out{backup_genai_config_->first};
       genai_config_out << backup_genai_config_->second.dump(4);
       genai_config_out.close();
+      backup_genai_config_.reset();
     }
   } catch (const std::exception& e) {
     logger_(LogLevel::kFatal,
@@ -425,9 +426,11 @@ void LLMInference::SetupGenaiConfigForEP(const std::string& model_path) {
 }
 
 LLMInference::~LLMInference() {
-  if (initialized_) Deinit();
+  Deinit();
 
-  OgaShutdown();
+  // Direct registration owns the GenAI environment until the last inference
+  // instance has released all models and sessions, including enumeration users.
+  ShutdownGenAiIfUnowned();
 }
 
 }  // namespace infer

@@ -192,6 +192,18 @@ endif()
 set(OGA_INCLUDE_DIR "${OGA_ROOT}/build/native/include")
 set(WAML_INCLUDE_DIR "${WAML_PACKAGE_ROOT}/include")
 
+# The direct-EP C API is present in the x64 0.16.0 package. Preserve older
+# ARM64 packages by compiling a clear unsupported-runtime diagnostic there.
+file(STRINGS "${OGA_INCLUDE_DIR}/ort_genai_c.h" OGA_DIRECT_EP_API
+     REGEX "^OGA_EXPORT void OGA_API_CALL OgaRegisterExecutionProviderLibrary")
+file(STRINGS "${OGA_INCLUDE_DIR}/ort_genai_c.h" OGA_DIRECT_EP_UNREGISTER_API
+     REGEX "^OGA_EXPORT void OGA_API_CALL OgaUnregisterExecutionProviderLibrary")
+if(OGA_DIRECT_EP_API AND OGA_DIRECT_EP_UNREGISTER_API)
+  target_compile_definitions(${PROJECT_NAME} PRIVATE MLPERF_WINDOWSML_DIRECT_EP_SUPPORTED=1)
+else()
+  target_compile_definitions(${PROJECT_NAME} PRIVATE MLPERF_WINDOWSML_DIRECT_EP_SUPPORTED=0)
+endif()
+
 file(GLOB OGA_LIBS "${OGA_LIB_DIR}/*.lib")
 file(GLOB OGA_DLLS "${OGA_LIB_DIR}/*.dll")
 file(GLOB WAML_LIBS "${WAML_LIB_DIR}/*.lib")

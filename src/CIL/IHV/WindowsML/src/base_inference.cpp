@@ -1,5 +1,6 @@
 #include "base_inference.h"
 #include "vendor_id.h"
+#include "ort_genai_c.h"
 
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Foundation.h>
@@ -170,6 +171,8 @@ enum class EpInitOutcome {
 
 static std::once_flag g_epRegistrationFlag;
 static EpInitOutcome g_epInitOutcome = EpInitOutcome::kActivationFailed;
+static std::mutex g_epModeMutex;
+static bool g_catalogUsed = false;
 
 static EpInitOutcome EnsureAndRegisterEPs(Ort::Env& env, cil::Logger& logger) {
   std::call_once(g_epRegistrationFlag, [&env, &logger]() {
@@ -368,6 +371,192 @@ namespace cil {
 namespace IHV {
 namespace infer {
 
+// OGA 0.16.0 exposes registration on Generators::GetOrtEnv(). Keep that
+// registration, our enumeration environment, and dependency directories alive
+// until the final model/session using this payload has been destroyed.
+struct DirectEpRegistration {
+  fs::path path;
+  Ort::Env env{ORT_LOGGING_LEVEL_ERROR, "MLPerfDirectEP"};
+  std::vector<DLL_DIRECTORY_COOKIE> directories;
+  HMODULE module = nullptr;
+  bool oga_registration_attempted = false;
+  bool oga_registered = false;
+  bool ort_registered = false;
+  std::map<std::string, fs::path> dependency_files;
+  cil::Logger logger;
+  static constexpr const char* kRegistrationName = "mlperf-direct-amdgpu";
+
+  explicit DirectEpRegistration(const fs::path& library, cil::Logger log)
+      : path(library), logger(log) {}
+
+  void VerifyLoadedDependencies() const {
+    for (const auto& [name, expected] : dependency_files) {
+      if (const auto loaded = ::GetModuleHandleW(expected.filename().c_str())) {
+        wchar_t actual[32768];
+        if (!::GetModuleFileNameW(loaded, actual, std::size(actual)) ||
+            !fs::equivalent(expected, actual)) {
+          throw std::runtime_error(
+              "A different payload DLL is already loaded: " + name);
+        }
+      }
+    }
+  }
+
+  void Register() {
+    auto is_amd_gpu = [](const Ort::ConstEpDevice& device) {
+      const std::string name = device.EpName();
+      return name == "AMDGPUExecutionProvider" ||
+             name == "MIGraphXExecutionProvider";
+    };
+    const auto existing = env.GetEpDevices();
+    if (std::any_of(existing.begin(), existing.end(), is_amd_gpu)) {
+      throw std::runtime_error(
+          "An AMD GPU EP is already registered in this process. Start a fresh "
+          "process with MLPERF_EP_LIBRARY_PATH set before enumeration.");
+    }
+    std::set<fs::path> dependency_directories{path.parent_path()};
+    for (const auto& entry :
+         fs::recursive_directory_iterator(path.parent_path())) {
+      if (::GetFileAttributesW(entry.path().c_str()) &
+          FILE_ATTRIBUTE_REPARSE_POINT) {
+        throw std::runtime_error("Direct EP payload contains a reparse point.");
+      }
+      if (entry.is_regular_file() &&
+          LowerCase(entry.path().extension().string()) == ".dll") {
+        if (!dependency_files
+                 .emplace(LowerCase(entry.path().filename().string()),
+                          entry.path())
+                 .second) {
+          throw std::runtime_error(
+              "Ambiguous DLL dependency basename in direct EP payload.");
+        }
+        dependency_directories.insert(entry.path().parent_path());
+      }
+    }
+    VerifyLoadedDependencies();
+    for (const auto& directory : dependency_directories) {
+      const auto cookie = ::AddDllDirectory(directory.c_str());
+      if (!cookie)
+        throw std::runtime_error("Cannot add direct EP dependency directory.");
+      directories.push_back(cookie);
+    }
+    module = ::LoadLibraryExW(
+        path.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!module) {
+      throw std::runtime_error(
+          "Cannot load direct EP DLL or its dependencies, Win32 error " +
+          std::to_string(::GetLastError()));
+    }
+    VerifyLoadedDependencies();
+    wchar_t loaded_path[32768];
+    if (!::GetModuleFileNameW(module, loaded_path, std::size(loaded_path)) ||
+        !fs::equivalent(path, loaded_path)) {
+      throw std::runtime_error(
+          "Loaded direct EP DLL identity differs from requested path.");
+    }
+    logger(LogLevel::kInfo, "MLPERF direct EP loaded: " + path.string());
+#if MLPERF_WINDOWSML_DIRECT_EP_SUPPORTED
+    oga_registration_attempted = true;
+    OgaRegisterExecutionProviderLibrary(kRegistrationName,
+                                        path.string().c_str());
+    oga_registered = true;
+#else
+    throw std::runtime_error(
+        "This GenAI package lacks the direct EP registration API. Use the "
+        "supported x64 GenAI 0.16.0 runtime.");
+#endif
+
+    // ORT normally shares the first environment with GenAI. Register on our
+    // own environment only when GenAI's registration is absent there. This
+    // handles separate environments without double-registering a shared one.
+    const auto registered = env.GetEpDevices();
+    if (!std::any_of(registered.begin(), registered.end(), is_amd_gpu)) {
+      env.RegisterExecutionProviderLibrary(kRegistrationName, path.wstring());
+      ort_registered = true;
+    }
+    VerifyLoadedDependencies();
+    logger(LogLevel::kInfo,
+           "MLPERF direct EP registered with ORT and OGA: " + path.string());
+  }
+
+  ~DirectEpRegistration() noexcept {
+    // Every session/model has been destroyed before BaseInference releases the
+    // final registration reference. Never let teardown exceptions escape.
+    const auto cleanup = [this](const char* step, auto&& operation) noexcept {
+      try {
+        operation();
+      } catch (const std::exception& error) {
+        try {
+          logger(LogLevel::kError,
+                 std::string(step) + " failed: " + error.what());
+        } catch (...) {
+          // A logging callback must not prevent the remaining cleanup.
+        }
+      } catch (...) {
+        try {
+          logger(LogLevel::kError, std::string(step) + " failed.");
+        } catch (...) {
+        }
+      }
+    };
+#if MLPERF_WINDOWSML_DIRECT_EP_SUPPORTED
+    if (oga_registered) {
+      cleanup("Direct EP OGA unregister",
+              [] { OgaUnregisterExecutionProviderLibrary(kRegistrationName); });
+    }
+#endif
+    if (ort_registered) {
+      cleanup("Direct EP ORT unregister", [this] {
+        env.UnregisterExecutionProviderLibrary(kRegistrationName);
+      });
+    }
+    // GetOrtEnv() may already have created GenAI globals when registration
+    // throws. Tear those down while the EP module and search directories live.
+    if (oga_registration_attempted) {
+      cleanup("Direct EP OGA shutdown", [] { OgaShutdown(); });
+    }
+    cleanup("Direct EP environment release",
+            [this] { env = Ort::Env(nullptr); });
+    if (module) ::FreeLibrary(module);
+    for (const auto cookie : directories) ::RemoveDllDirectory(cookie);
+  }
+};
+
+static std::shared_ptr<DirectEpRegistration> g_directEp;
+
+static std::shared_ptr<DirectEpRegistration> AcquireDirectEp(
+    const fs::path& requested, cil::Logger logger) {
+  std::lock_guard lock(g_epModeMutex);
+  if (g_catalogUsed) {
+    throw std::runtime_error(
+        "Catalog EP discovery already ran. Direct EP requires a fresh "
+        "process.");
+  }
+  if (!requested.is_absolute() || !fs::is_regular_file(requested)) {
+    throw std::runtime_error(
+        "MLPERF_EP_LIBRARY_PATH must name an existing absolute DLL path.");
+  }
+  for (auto part = requested; !part.empty(); part = part.parent_path()) {
+    if (::GetFileAttributesW(part.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) {
+      throw std::runtime_error(
+          "MLPERF_EP_LIBRARY_PATH contains a reparse point.");
+    }
+    if (part == part.root_path()) break;
+  }
+  const auto path = fs::canonical(requested);
+  if (g_directEp && !fs::equivalent(g_directEp->path, path)) {
+    throw std::runtime_error(
+        "Another direct EP payload is active in this process.");
+  }
+  if (!g_directEp) {
+    auto registration = std::make_shared<DirectEpRegistration>(path, logger);
+    registration->Register();
+    g_directEp = std::move(registration);
+  }
+  return g_directEp;
+}
+
 BaseInference::BaseInference(
     const std::string& model_path, const std::string& model_name,
     const std::string& ep_name, const std::string& deps_dir,
@@ -412,6 +601,30 @@ BaseInference::BaseInference(
   }
 
   if (ep_name_.find("WindowsML") != std::string::npos) {
+    const auto direct_path = _wgetenv(L"MLPERF_EP_LIBRARY_PATH");
+    if (direct_path && *direct_path) {
+      try {
+        direct_ep_registration_ = AcquireDirectEp(direct_path, logger_);
+        DetectWindowsMLDevices(direct_ep_registration_->env, {});
+        if (!winml_devices_.has_value() || winml_devices_->empty()) {
+          SetErrorMessage(
+              "The direct EP reported no matching WindowsML device.");
+        }
+      } catch (const std::exception& error) {
+        SetErrorMessage("Direct EP initialization failed: " +
+                        std::string(error.what()));
+      }
+      return;
+    }
+    {
+      std::lock_guard lock(g_epModeMutex);
+      if (g_directEp) {
+        SetErrorMessage(
+            "A direct EP is active. Catalog mode requires a fresh process.");
+        return;
+      }
+      g_catalogUsed = true;
+    }
     Ort::Env env(ORT_LOGGING_LEVEL_ERROR, "OGA");
 
     switch (EnsureAndRegisterEPs(env, logger_)) {
@@ -518,12 +731,27 @@ BaseInference::BaseInference(
 }
 
 BaseInference::~BaseInference() {
+  {
+    std::lock_guard lock(g_epModeMutex);
+    direct_ep_registration_.reset();
+    if (g_directEp && g_directEp.use_count() == 1) g_directEp.reset();
+  }
   if (ep_dll_dir_cookie_) {
     ::RemoveDllDirectory(ep_dll_dir_cookie_);
     ep_dll_dir_cookie_ = nullptr;
   }
   // Intentionally not calling winrt::uninit_apartment() to keep apartment
   // alive across multiple BaseInference lifetimes and avoid teardown races.
+}
+
+void BaseInference::ShutdownGenAiIfUnowned() {
+  std::lock_guard lock(g_epModeMutex);
+  if (!g_directEp) OgaShutdown();
+}
+
+void BaseInference::VerifyDirectEpDependencies() {
+  if (direct_ep_registration_)
+    direct_ep_registration_->VerifyLoadedDependencies();
 }
 
 const API_IHV_DeviceList_t* const BaseInference::EnumerateDevices() {
@@ -654,7 +882,12 @@ void BaseInference::DetectWindowsMLDevices(
           !device_type_.empty() && (type.empty() || type != device_type_))
         continue;
 
-      if (!supported_eps.contains(ep)) continue;
+      const bool direct_amd_gpu =
+          direct_ep_registration_ && (ep == "AMDGPUExecutionProvider" ||
+                                      ep == "MIGraphXExecutionProvider");
+      if (!supported_eps.contains(ep) && !direct_amd_gpu) continue;
+
+      if (direct_ep_registration_ && !direct_amd_gpu) continue;
 
       if (!device_ep.empty() && device_ep != LowerCase(ep)) continue;
 
