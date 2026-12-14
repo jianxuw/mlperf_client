@@ -381,10 +381,9 @@ struct DirectEpRegistration {
   HMODULE module = nullptr;
   bool oga_registration_attempted = false;
   bool oga_registered = false;
-  bool ort_registered = false;
   std::map<std::string, fs::path> dependency_files;
   cil::Logger logger;
-  static constexpr const char* kRegistrationName = "mlperf-direct-amdgpu";
+  static constexpr const char* kRegistrationName = "AMDGPUExecutionProvider";
 
   explicit DirectEpRegistration(const fs::path& library, cil::Logger log)
       : path(library), logger(log) {}
@@ -467,17 +466,25 @@ struct DirectEpRegistration {
         "supported x64 GenAI 0.16.0 runtime.");
 #endif
 
-    // ORT normally shares the first environment with GenAI. Register on our
-    // own environment only when GenAI's registration is absent there. This
-    // handles separate environments without double-registering a shared one.
+    // The bundled IHV and GenAI import the same onnxruntime.dll. CreateEnv
+    // returns that runtime's shared environment, so the OGA call above also
+    // registers our enumeration environment. Device absence does not imply
+    // registration absence and must never trigger a second registration.
     const auto registered = env.GetEpDevices();
-    if (!std::any_of(registered.begin(), registered.end(), is_amd_gpu)) {
-      env.RegisterExecutionProviderLibrary(kRegistrationName, path.wstring());
-      ort_registered = true;
+    for (const auto& device : registered) {
+      logger(LogLevel::kInfo,
+             "MLPERF direct EP device after registration: EP=" +
+                 std::string(device.EpName()));
     }
     VerifyLoadedDependencies();
     logger(LogLevel::kInfo,
            "MLPERF direct EP registered with ORT and OGA: " + path.string());
+    if (!std::any_of(registered.begin(), registered.end(), is_amd_gpu)) {
+      throw std::runtime_error(
+          "Direct EP registration succeeded as AMDGPUExecutionProvider, but "
+          "ORT reported no AMD GPU devices. Check the GPU and driver, and "
+          "that IHV and GenAI load the same onnxruntime.dll.");
+    }
   }
 
   ~DirectEpRegistration() noexcept {
@@ -506,11 +513,6 @@ struct DirectEpRegistration {
               [] { OgaUnregisterExecutionProviderLibrary(kRegistrationName); });
     }
 #endif
-    if (ort_registered) {
-      cleanup("Direct EP ORT unregister", [this] {
-        env.UnregisterExecutionProviderLibrary(kRegistrationName);
-      });
-    }
     // GetOrtEnv() may already have created GenAI globals when registration
     // throws. Tear those down while the EP module and search directories live.
     if (oga_registration_attempted) {
