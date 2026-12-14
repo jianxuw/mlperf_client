@@ -490,9 +490,20 @@ struct DirectEpRegistration {
   ~DirectEpRegistration() noexcept {
     // Every session/model has been destroyed before BaseInference releases the
     // final registration reference. Never let teardown exceptions escape.
-    const auto cleanup = [this](const char* step, auto&& operation) noexcept {
+    const auto log_cleanup = [this](const char* step,
+                                    const char* phase) noexcept {
+      try {
+        logger(LogLevel::kInfo, std::string(step) + phase);
+      } catch (...) {
+        // Logging must not change resource cleanup.
+      }
+    };
+    const auto cleanup = [this, &log_cleanup](const char* step,
+                                              auto&& operation) noexcept {
+      log_cleanup(step, " starting");
       try {
         operation();
+        log_cleanup(step, " complete");
       } catch (const std::exception& error) {
         try {
           logger(LogLevel::kError,
@@ -507,21 +518,28 @@ struct DirectEpRegistration {
         }
       }
     };
-#if MLPERF_WINDOWSML_DIRECT_EP_SUPPORTED
-    if (oga_registered) {
-      cleanup("Direct EP OGA unregister",
-              [] { OgaUnregisterExecutionProviderLibrary(kRegistrationName); });
-    }
-#endif
     // GetOrtEnv() may already have created GenAI globals when registration
-    // throws. Tear those down while the EP module and search directories live.
+    // throws. Shutdown must destroy its cached sessions and allocators before
+    // unregistering their EP. Our shared Env reference keeps the EP registered
+    // through that teardown. Do not call OgaUnregister after Shutdown: its
+    // GetOrtEnv() call would lazily create new GenAI globals.
     if (oga_registration_attempted) {
       cleanup("Direct EP OGA shutdown", [] { OgaShutdown(); });
     }
+    if (oga_registered) {
+      cleanup("Direct EP ORT unregister", [this] {
+        env.UnregisterExecutionProviderLibrary(kRegistrationName);
+      });
+    }
     cleanup("Direct EP environment release",
             [this] { env = Ort::Env(nullptr); });
-    if (module) ::FreeLibrary(module);
-    for (const auto cookie : directories) ::RemoveDllDirectory(cookie);
+    if (module) {
+      cleanup("Direct EP module release", [this] { ::FreeLibrary(module); });
+    }
+    for (const auto cookie : directories) {
+      cleanup("Direct EP dependency directory release",
+              [cookie] { ::RemoveDllDirectory(cookie); });
+    }
   }
 };
 
