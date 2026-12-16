@@ -50,10 +50,11 @@ set(OCOS_BUILD_JAVA                 OFF CACHE BOOL "" FORCE)
 set(OCOS_BUILD_ANDROID              OFF CACHE BOOL "" FORCE)
 set(OCOS_BUILD_APPLE_FRAMEWORK      OFF CACHE BOOL "" FORCE)
 
+# Native Unicode Mark matchers for the exact Qwen3.5 pre-tokenizer regex.
 FetchContent_Declare(
     ort_extensions
     GIT_REPOSITORY https://github.com/microsoft/onnxruntime-extensions.git
-    GIT_TAG        e094cc816679d0b2b5fe2b4fd7f73e5b1844b425
+    GIT_TAG        f29716e7f7f60d17b803ca06fde1e088c545ae03
     GIT_CONFIG     core.longpaths=true
 )
 FetchContent_MakeAvailable(ort_extensions)

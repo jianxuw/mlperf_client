@@ -30,6 +30,7 @@
 #include <log4cxx/xml/domconfigurator.h>
 
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -508,6 +509,13 @@ int main(int argc, char* argv[]) {
     csv_export_path = option.value();
     LOG4CXX_INFO(loggerMain, "CSV export enabled: " << csv_export_path);
   }
+  const auto trace_main_phase = [](const char* phase) {
+    std::clog << "MLPERF_MAIN_LIFECYCLE phase=" << phase << std::endl;
+    std::fflush(nullptr);
+  };
+  // Destroy controller-owned runtime objects while Log4Cxx is still alive.
+  // Its SIGINT handler uses only static state, not the controller instance.
+  {
   cli::SystemController controller(config_path, unpacker, output_dir, data_dir,
                                    skip_failed_prompts);
   controller.SetCSVExportPath(csv_export_path);
@@ -564,8 +572,15 @@ int main(int argc, char* argv[]) {
   };
 
   controller.Run(logger, enumerate_only, device_id);
+  trace_main_phase("run_returned");
+  }
+  trace_main_phase("controller_destroyed");
+  unpacker.reset();
+  trace_main_phase("dependencies_destroyed");
 
+  trace_main_phase("logger_shutdown_begin");
   log4cxx::LogManager::shutdown();
+  trace_main_phase("logger_shutdown_end");
   std::string pause_option_value =
       command_parser.GetOptionValue("pause");  // the Default value is true
   if (pause_option_value == "true") {
@@ -573,5 +588,6 @@ int main(int argc, char* argv[]) {
     getchar();  // Wait for a key press
   }
 
+  trace_main_phase("return_normal");
   return 0;
 }

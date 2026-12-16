@@ -157,6 +157,7 @@ include(FetchContent)
 FetchContent_Declare(
   OGA
   URL ${MML_OGA_URL}
+  TLS_VERIFY ON
   ${MML_OGA_INTEGRITY_ARGS}
 )
 
