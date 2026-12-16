@@ -343,7 +343,7 @@ bool BenchmarkRunner::IsEpSupportedOnThisPlatform(
       return utils::SupportsVendorID(utils::VendorID::kNVIDIA);
 #endif
 #if WITH_IHV_DIFFUSERS_AMD
-    if (backend == "ryzenai")
+    if (backend == "ryzenai" || backend == "amdgpu")
       return utils::SupportsVendorID(utils::VendorID::kAMD);
 #endif
 #if WITH_IHV_DIFFUSERS_APPLE

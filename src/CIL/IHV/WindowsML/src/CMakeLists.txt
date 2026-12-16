@@ -78,11 +78,16 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../common" common_cil)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../common/directml" common_directml_cil)
 
 # Centralized version pins. Bump here, then nuke build/IHV/WindowsML to force re-install.
+set(MML_OGA_INTEGRITY_ARGS)
+set(MML_OGA_PACKAGE_SHA256 "unrecorded-arm64-package")
 if(CMAKE_GENERATOR_PLATFORM MATCHES "ARM64" OR
    CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|arm64|aarch64")
   set(MML_OGA_VERSION "0.15.2")
 else()
-  set(MML_OGA_VERSION "0.16.0")
+  set(MML_OGA_VERSION "0.20.0")
+  set(MML_OGA_PACKAGE_SHA256 "429f13b81f0add73172ea87671e33e24a6289832fa1cd8682e95173f17192709")
+  set(MML_OGA_INTEGRITY_ARGS URL_HASH
+      "SHA256=429f13b81f0add73172ea87671e33e24a6289832fa1cd8682e95173f17192709")
 endif()
 set(MML_WINML_VERSION  "2.4.66-preview")
 set(MML_OGA_URL   "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntimeGenAI.WinML/${MML_OGA_VERSION}")
@@ -152,6 +157,7 @@ include(FetchContent)
 FetchContent_Declare(
   OGA
   URL ${MML_OGA_URL}
+  ${MML_OGA_INTEGRITY_ARGS}
 )
 
 FetchContent_MakeAvailable(
@@ -208,6 +214,11 @@ file(GLOB OGA_LIBS "${OGA_LIB_DIR}/*.lib")
 file(GLOB OGA_DLLS "${OGA_LIB_DIR}/*.dll")
 file(GLOB WAML_LIBS "${WAML_LIB_DIR}/*.lib")
 file(GLOB WAML_DLLS "${WAML_DLL_DIR}/*.dll")
+file(SHA256 "${OGA_LIB_DIR}/onnxruntime-genai.dll" MML_OGA_DLL_SHA256)
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    MLPERF_OGA_PACKAGE_VERSION="${MML_OGA_VERSION}"
+    MLPERF_OGA_PACKAGE_SHA256="${MML_OGA_PACKAGE_SHA256}"
+    MLPERF_OGA_DLL_SHA256="${MML_OGA_DLL_SHA256}")
 
 target_include_directories(${PROJECT_NAME}
     PUBLIC
@@ -225,6 +236,7 @@ target_link_libraries(${PROJECT_NAME}
     nlohmann_json_schema_validator::validator
     common_cil
     common_directml_cil
+    bcrypt
     ${OGA_LIBS}
     ${WAML_LIBS}
 )

@@ -1,5 +1,7 @@
 #include "tokenizer.h"
 
+#include <exception>
+
 #include "common/scope_exit.h"
 #include "ortx_tokenizer.h"
 #include "ortx_utils.h"
@@ -166,21 +168,51 @@ bool Tokenizer::DetectChatTemplateInText(const std::string& text) const {
 
 }  // namespace cil::tools
 
+namespace {
+thread_local std::string tokenizer_last_error;
+thread_local const char* tokenizer_error_message = "";
+
+void SetTokenizerError(const char* message) noexcept {
+  try {
+    tokenizer_last_error = message;
+    tokenizer_error_message = tokenizer_last_error.c_str();
+  } catch (...) {
+    tokenizer_error_message = "Unable to retain tokenizer diagnostic (allocation failure)";
+  }
+}
+}  // namespace
+
 extern "C" {
+
+// The pointer remains owned by this DLL and valid until creation is attempted
+// again on this thread. Callers copy it before unloading the library.
+TOKENIZER_API const char* get_tokenizer_last_error() noexcept {
+  return tokenizer_error_message;
+}
 
 TOKENIZER_API cil::tools::ITokenizer* create_tokenizer(
     const char* tokenizer_dir, int* out_status) {
-  std::string error;
-
-  auto tokenizer = cil::tools::Tokenizer::Create(tokenizer_dir, error);
-
-  if (!tokenizer) {
-    if (out_status) *out_status = -1;
-    return nullptr;
+  SetTokenizerError("");
+  if (out_status) *out_status = -1;
+  try {
+    if (!tokenizer_dir) {
+      SetTokenizerError("Tokenizer directory is null");
+      return nullptr;
+    }
+    std::string error;
+    auto tokenizer = cil::tools::Tokenizer::Create(tokenizer_dir, error);
+    if (!tokenizer) {
+      SetTokenizerError(error.empty() ? "ORT Extensions returned no tokenizer" : error.c_str());
+      return nullptr;
+    }
+    if (out_status) *out_status = 0;
+    return tokenizer.release();
+  } catch (const std::exception& error) {
+    SetTokenizerError(error.what());
+  } catch (...) {
+    SetTokenizerError("Unknown exception while creating tokenizer");
   }
-  if (out_status) *out_status = 0;
-
-  return tokenizer.release();
+  return nullptr;
 }
 
 TOKENIZER_API void destroy_tokenizer(cil::tools::ITokenizer* ptr) {

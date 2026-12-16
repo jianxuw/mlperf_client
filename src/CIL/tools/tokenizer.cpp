@@ -3,9 +3,11 @@
 #include <log4cxx/logger.h>
 
 #include <dylib.hpp>
+#include <filesystem>
 #include <optional>
 
 #include "unpacker.h"
+#include "utils.h"
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #endif
@@ -58,10 +60,29 @@ Tokenizer::Tokenizer(const std::string& tokenizer_dir, std::string& error)
   }
 
   int status_code = 0;
+  LOG4CXX_INFO(logger_tools, "Tokenizer data directory: " << tokenizer_dir);
+  for (const auto* name : {"tokenizer.json", "tokenizer_config.json",
+                           "special_tokens_map.json", "chat_template.jinja"}) {
+    const auto path = std::filesystem::path(tokenizer_dir) / name;
+    if (std::filesystem::is_regular_file(path)) {
+      LOG4CXX_INFO(logger_tools, "Tokenizer metadata " << name << " SHA256="
+                       << utils::ComputeFileSHA256(path.string(), logger_tools));
+    }
+  }
   ITokenizer* raw = create_fn(tokenizer_dir.c_str(), &status_code);
 
   if (!raw) {
     error = "create_tokenizer returned null";
+    // Older tokenizer DLLs do not export diagnostics; keep their original ABI.
+    try {
+      auto last_error = impl_->lib->get_function<const char*()>(
+          "get_tokenizer_last_error");
+      if (const char* detail = last_error(); detail && *detail) {
+        error += std::string(": ") + detail;
+      }
+    } catch (const std::exception&) {
+      // Symbol lookup is optional for compatibility with existing DLLs.
+    }
     LOG4CXX_ERROR(logger_tools, error);
   } else {
     impl_->tok = {raw, destroy_fn};

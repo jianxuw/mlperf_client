@@ -1,4 +1,6 @@
 #include "llm_inference.h"
+#include "graph_capture_compat.h"
+#include "oga_runtime_identity.h"
 
 #include <filesystem>
 #include <string_view>
@@ -22,7 +24,7 @@ namespace fs = std::filesystem;
 
 namespace {
 const std::unordered_set<std::string> kEPConfigSetup = {
-    "DirectML", "OpenVINO", "NvTensorRtRtx", "RyzenAI"};
+    "DirectML", "OpenVINO", "NvTensorRtRtx", "RyzenAI", "AMDGPUExecutionProvider"};
 }
 
 namespace cil {
@@ -80,6 +82,27 @@ void LLMInference::Init(const nlohmann::json& model_config,
   if (!error_message_.empty()) return;
 
   try {
+    HMODULE oga_module = nullptr;
+    if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             reinterpret_cast<LPCWSTR>(&OgaCreateModel), &oga_module)) {
+      throw std::runtime_error("Cannot resolve the loaded OGA module identity");
+    }
+    std::vector<wchar_t> module_path(32768);
+    const DWORD path_length = ::GetModuleFileNameW(oga_module, module_path.data(),
+                                                  static_cast<DWORD>(module_path.size()));
+    if (!path_length || path_length >= module_path.size()) {
+      throw std::runtime_error("Cannot resolve the loaded OGA module path");
+    }
+    const fs::path loaded_oga(std::wstring(module_path.data(), path_length));
+    const auto loaded_sha256 = HashOgaRuntime(loaded_oga);
+    if (loaded_sha256 != MLPERF_OGA_DLL_SHA256) {
+      throw std::runtime_error("Loaded OGA module SHA256 differs from the configured package DLL");
+    }
+    logger_(LogLevel::kInfo,
+            std::format("MLPERF_OGA_RUNTIME package_version={} package_sha256={} library={} library_sha256={}",
+                        MLPERF_OGA_PACKAGE_VERSION, MLPERF_OGA_PACKAGE_SHA256,
+                        loaded_oga.string(), loaded_sha256));
     if (!oga_model_)
       CheckResult(OgaCreateModel(model_folder.string().c_str(), &oga_model_));
 
@@ -426,6 +449,12 @@ void LLMInference::SetupGenaiConfigForEP(const std::string& model_path) {
     nlohmann::json genai_config;
     genai_config_reader >> genai_config;
     genai_config_reader.close();
+    const auto original_genai_config = genai_config;
+    if (DisableIncompatibleAmdGraphCapture(genai_config)) {
+      any_updated = true;
+      logger_(LogLevel::kInfo,
+              "MLPERF_AMDGPU_GRAPH_CAPTURE past_present_share_buffer=false enable_graph_capture=0 run_model_config=" + genai_config_path.string());
+    }
 
     for (auto& value : genai_config["model"]) {
       if (value.is_object() &&
@@ -450,7 +479,7 @@ void LLMInference::SetupGenaiConfigForEP(const std::string& model_path) {
     }
 
     if (any_updated) {
-      backup_genai_config_ = {genai_config_path.string(), genai_config};
+      backup_genai_config_ = {genai_config_path.string(), original_genai_config};
     } else {
       return;
     }
