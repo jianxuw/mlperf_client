@@ -51,6 +51,15 @@ const std::map<SupportedModel, ModelInfo> kSupportedModelsInfo = {
     {SupportedModel::flux_2_klein_4b,
      {"flux_2_klein_4b", "Flux 2 Klein 4B", ModelInfo::Type::kImage,
       ModelInfo::Category::kExperimental}},
+    {SupportedModel::gemma_4_e4b_it,
+     {"gemma_4_e4b_it", "Gemma 4 E4B IT", ModelInfo::Type::kLLM,
+      ModelInfo::Category::kCustom}},
+    {SupportedModel::qwen_3_8_27b,
+     {"qwen_3_8_27b", "Qwen 3.8 27B", ModelInfo::Type::kLLM,
+      ModelInfo::Category::kCustom}},
+    {SupportedModel::qwen_3_6_35b_a3b,
+     {"qwen_3_6_35b_a3b", "Qwen 3.6 35B A3B", ModelInfo::Type::kLLM,
+      ModelInfo::Category::kCustom}},
 };
 
 /// Accepted image scenario aliases and the ModelBaseName each one resolves to.
@@ -204,8 +213,9 @@ BenchmarkRunner::ModelInfo::Category BenchmarkRunner::ClassifyModelBaseName(
 }
 
 bool BenchmarkRunner::IsSupportedModel(const std::string& model_base_name) {
-  return !model_base_name.empty() &&
-         ClassifyModelBaseName(model_base_name) != ModelInfo::Category::kCustom;
+  // Registered custom models are supported without implying an official
+  // benchmark category. Unknown names must still fail the CLI whitelist.
+  return ParseSupportedModel(model_base_name).has_value();
 }
 
 std::string BenchmarkRunner::ModelBaseNameToPrettyName(

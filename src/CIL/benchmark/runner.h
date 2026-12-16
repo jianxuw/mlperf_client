@@ -131,6 +131,9 @@ class BenchmarkRunner {
     phi_4_reasoning_14b,
     qwen_3_8b,
     flux_2_klein_4b,
+    gemma_4_e4b_it,
+    qwen_3_8_27b,
+    qwen_3_6_35b_a3b,
   };
 
   /**
