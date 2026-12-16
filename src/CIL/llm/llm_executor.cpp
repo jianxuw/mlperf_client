@@ -18,6 +18,7 @@
 #include "executor_logger.h"
 #include "json_schema.h"
 #include "llm_inference.h"
+#include "llm_paths.h"
 #include "prompt_file_reader.h"
 #include "scenario_data_provider.h"
 #include "tools/tokenizer.h"
@@ -63,6 +64,9 @@ LLMExecutor::LLMExecutor(
   benchmark_result_.model_base_name = model_base_name;
 
   model_path_ = utils::NormalizePath(model_path_);
+  // A complete OGA package may use nested decoder/embedding graphs. Keep
+  // genai_config.json as its file anchor; WindowsML resolves the parent folder.
+  model_path_ = ResolveLlmModelAnchor(model_path_).string();
 
   if (!fs::is_regular_file(model_path_)) {
     benchmark_result_.error_message =
@@ -91,7 +95,7 @@ LLMExecutor::LLMExecutor(
   std::string error;
 
   std::string tokenizer_parent_path =
-      fs::path(data_provider_->GetLLMTokenizerPath()).parent_path().string();
+      ResolveLlmTokenizerDirectory(data_provider_->GetLLMTokenizerPath()).string();
   try {
     tokenizer_ =
         std::make_unique<cil::tools::Tokenizer>(tokenizer_parent_path, error);

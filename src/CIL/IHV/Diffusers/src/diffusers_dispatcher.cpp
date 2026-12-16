@@ -64,6 +64,7 @@ std::string ResolveVendor(const std::string& ep_settings_json) {
       if (b == "MPS") return "APPLE";
       if (b == "XPU") return "INTEL";
       if (b == "RYZENAI") return "AMD";
+      if (b == "AMDGPU") return "AMD";
     }
   } catch (const std::exception&) {
     // Fall through — caller will report the empty vendor.

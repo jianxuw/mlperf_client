@@ -182,6 +182,47 @@ const std::vector<int32_t>& LLMInference::Run(
     }
 
     if (oga_bench_generator_) {
+      // Resolve optional 0.16+ telemetry from the same already-loaded module
+      // that owns OgaCreateModel. Older NuGet headers/exports remain usable.
+      HMODULE oga_module = nullptr;
+      if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              reinterpret_cast<LPCWSTR>(&OgaCreateModel),
+                              &oga_module)) {
+        using GetStats = OgaResult* (WINAPI *)(const OgaGenerator*, void**);
+        using GetCount = OgaResult* (WINAPI *)(const void*, const char*, uint64_t*);
+        using DestroyStats = void (WINAPI *)(void*);
+        const auto get_stats = reinterpret_cast<GetStats>(
+            ::GetProcAddress(oga_module, "OgaGenerator_GetSpeculativeStats"));
+        const auto get_count = reinterpret_cast<GetCount>(
+            ::GetProcAddress(oga_module, "OgaSpeculativeStatsGetCount"));
+        const auto destroy = reinterpret_cast<DestroyStats>(
+            ::GetProcAddress(oga_module, "OgaDestroySpeculativeStats"));
+        if (get_stats && get_count && destroy) {
+          void* raw_stats = nullptr;
+          try {
+            CheckResult(get_stats(oga_bench_generator_, &raw_stats));
+            if (!raw_stats) throw std::runtime_error("No speculative statistics snapshot");
+            const std::unique_ptr<void, DestroyStats> stats(raw_stats, destroy);
+            raw_stats = nullptr;
+            uint64_t rounds = 0, proposed = 0, evaluated = 0, accepted = 0;
+            CheckResult(get_count(stats.get(), "rounds", &rounds));
+            CheckResult(get_count(stats.get(), "draft_tokens_proposed", &proposed));
+            CheckResult(get_count(stats.get(), "draft_tokens_evaluated", &evaluated));
+            CheckResult(get_count(stats.get(), "draft_tokens_accepted", &accepted));
+            logger_(LogLevel::kInfo,
+                    std::format("MLPERF_DRAFTOR_STATS rounds={} proposed={} evaluated={} accepted={}",
+                                rounds, proposed, evaluated, accepted));
+          } catch (const std::exception&) {
+            if (raw_stats) destroy(raw_stats);
+            logger_(LogLevel::kInfo, "MLPERF_DRAFTOR_STATS unavailable=api_error");
+          }
+        } else {
+          logger_(LogLevel::kInfo, "MLPERF_DRAFTOR_STATS unavailable=missing_exports");
+        }
+      } else {
+        logger_(LogLevel::kInfo, "MLPERF_DRAFTOR_STATS unavailable=module_identity");
+      }
       OgaDestroyGenerator(oga_bench_generator_);
       oga_bench_generator_ = 0;
     }

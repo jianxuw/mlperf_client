@@ -67,6 +67,7 @@ _BACKEND_TO_VENDOR = {
     "CUDA": "NVIDIA",
     "MPS": "APPLE",
     "RYZENAI": "AMD",
+    "AMDGPU": "AMDGPU",
 }
 
 
@@ -147,6 +148,8 @@ class ImageInference:
         dtype = vendor.normalize_dtype(vendor.default_dtype())
 
         cf = dict(component_files or {})
+        if backend_str == "AMDGPU":
+            cf["__device_id__"] = str(int(device_id or 0))
         if pipeline_class:
             cf["__pipeline_class__"] = pipeline_class
         if hf_base_id:
