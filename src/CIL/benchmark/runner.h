@@ -138,6 +138,7 @@ class BenchmarkRunner {
     gemma_4_e4b_it,
     qwen_3_8_27b,
     qwen_3_6_35b_a3b,
+    phi_4_reasoning_14b,
   };
 
   /**

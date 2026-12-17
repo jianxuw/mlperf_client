@@ -15,6 +15,9 @@ from vendors.base import Vendor
 def get_vendor(device_vendor: str | None = None,
                device_type: str | None = None) -> Vendor:
     v = (device_vendor or "").strip().lower()
+    if v == "amdgpu":
+        from vendors.amdgpu import AmdGpuVendor
+        return AmdGpuVendor()
     if v in ("nvidia", "cuda"):
         from vendors.nvidia import NvidiaVendor
         return NvidiaVendor()

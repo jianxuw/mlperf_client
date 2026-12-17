@@ -492,7 +492,8 @@
                             "enum": [
                               "CUDA",
                               "MPS",
-                              "RYZENAI"
+                              "RYZENAI",
+                              "AMDGPU"
                             ]
                           },
                           "device_type": {

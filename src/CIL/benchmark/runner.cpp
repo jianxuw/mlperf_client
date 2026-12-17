@@ -26,6 +26,7 @@ const std::unordered_map<std::string, std::string>
     kScenarioNameAliasToModelBaseName = {
         {"llama3", "llama_3_1_8b_instruct"},
         {"phi4mini", "phi_4_mini_instruct"},
+        {"phi4reason", "phi_4_reasoning_14b"},
         {"qwen3", "qwen_3_8b"},
 };
 
@@ -41,6 +42,9 @@ const std::map<SupportedModel, ModelInfo> kSupportedModelsInfo = {
     {SupportedModel::qwen_3_8b,
      {"qwen_3_8b", "Qwen 3 8B", ModelInfo::Type::kLLM,
       ModelInfo::Category::kBase}},
+    {SupportedModel::phi_4_reasoning_14b,
+     {"phi_4_reasoning_14b", "Phi 4 Reasoning 14B", ModelInfo::Type::kLLM,
+      ModelInfo::Category::kExtended}},
     {SupportedModel::flux_2_klein_4b,
      {"flux_2_klein_4b", "Flux 2 Klein 4B", ModelInfo::Type::kImage,
       ModelInfo::Category::kBase}},
@@ -372,7 +376,7 @@ bool BenchmarkRunner::IsEpSupportedOnThisPlatform(
       return utils::SupportsVendorID(utils::VendorID::kNVIDIA);
 #endif
 #if WITH_IHV_DIFFUSERS_AMD
-    if (backend == "ryzenai")
+    if (backend == "ryzenai" || backend == "amdgpu")
       return utils::SupportsVendorID(utils::VendorID::kAMD);
 #endif
 #if WITH_IHV_DIFFUSERS_APPLE

@@ -68,6 +68,13 @@ if(CMAKE_GENERATOR_PLATFORM MATCHES "ARM64" OR
 endif()
 set(MML_OGA_PACKAGE_ID "Microsoft.ML.OnnxRuntimeGenAI.WinML")
 set(MML_OGA_VERSION "0.17.0")
+set(MML_OGA_SHA256 "")
+if(NOT _windowsml_is_arm64)
+  # 0.17 forces AMDGPU graph capture even for non-shared KV exports.
+  # 0.20 implements the verified enable_graph_capture=0 provider option.
+  set(MML_OGA_VERSION "0.20.0")
+  set(MML_OGA_SHA256 "429f13b81f0add73172ea87671e33e24a6289832fa1cd8682e95173f17192709")
+endif()
 set(MML_WINML_VERSION "2.6.74-rc")
 message(STATUS
     "WindowsML packages: ${MML_OGA_PACKAGE_ID} ${MML_OGA_VERSION}, Microsoft.Windows.AI.MachineLearning ${MML_WINML_VERSION}")
@@ -195,6 +202,9 @@ if(MLPERF_OGA_NUGET_PACKAGE)
   set(OGA_ROOT "${CMAKE_CURRENT_BINARY_DIR}/.nuget/packages/${MML_OGA_PACKAGE_ID}")
   set(OGA_VERSION_STAMP "${OGA_ROOT}/.installed-package")
   file(SHA256 "${MLPERF_OGA_NUGET_PACKAGE}" _oga_package_hash)
+  if(MML_OGA_SHA256 AND NOT _oga_package_hash STREQUAL MML_OGA_SHA256)
+    message(FATAL_ERROR "OGA package SHA256 differs from the pinned official package")
+  endif()
   set(_oga_install_id "${MML_OGA_PACKAGE_ID}:${MML_OGA_VERSION}:${_oga_package_hash}")
   if(EXISTS "${OGA_VERSION_STAMP}")
     file(READ "${OGA_VERSION_STAMP}" _installed_oga)
@@ -230,9 +240,15 @@ if(MLPERF_OGA_NUGET_PACKAGE)
         "The local OGA package must be ${MML_OGA_PACKAGE_ID} ${MML_OGA_VERSION}")
   endif()
 else()
+  set(_oga_hash_args "")
+  if(MML_OGA_SHA256)
+    list(APPEND _oga_hash_args URL_HASH "SHA256=${MML_OGA_SHA256}")
+  endif()
   FetchContent_Declare(
     OGA
     URL ${MML_OGA_URL}
+    TLS_VERIFY ON
+    ${_oga_hash_args}
   )
   FetchContent_MakeAvailable(OGA)
   set(OGA_ROOT "${oga_SOURCE_DIR}")
@@ -275,6 +291,13 @@ if(NOT EXISTS "${OGA_CUDA_DLL}")
   message(FATAL_ERROR
       "${MML_OGA_PACKAGE_ID} ${MML_OGA_VERSION} has no ${_oga_cuda_runtime_id} CUDA sidecar")
 endif()
+if(MML_OGA_SHA256)
+  file(SHA256 "${OGA_ROOT}/runtimes/${_oga_cuda_runtime_id}/native/onnxruntime-genai-cuda.dll" _oga_bundled_cuda_hash)
+  file(SHA256 "${OGA_CUDA_DLL}" _oga_selected_cuda_hash)
+  if(NOT _oga_selected_cuda_hash STREQUAL _oga_bundled_cuda_hash)
+    message(FATAL_ERROR "OGA CUDA sidecar differs from the pinned WinML package; do not mix runtime payloads")
+  endif()
+endif()
 
 # Generate C++/WinRT projection headers before build
 find_program(CPPWINRT_EXECUTABLE NAMES cppwinrt)
@@ -306,6 +329,18 @@ else()
 endif()
 
 set(OGA_INCLUDE_DIR "${OGA_ROOT}/build/native/include")
+file(SHA256 "${OGA_LIB_DIR}/onnxruntime-genai.dll" _oga_dll_hash)
+set(_oga_identity_package_hash "not_recorded")
+if(MML_OGA_SHA256)
+  set(_oga_identity_package_hash "${MML_OGA_SHA256}")
+elseif(MLPERF_OGA_NUGET_PACKAGE)
+  set(_oga_identity_package_hash "${_oga_package_hash}")
+endif()
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+  MLPERF_OGA_PACKAGE_VERSION="${MML_OGA_VERSION}"
+  MLPERF_OGA_PACKAGE_SHA256="${_oga_identity_package_hash}"
+  MLPERF_OGA_DLL_SHA256="${_oga_dll_hash}"
+)
 set(WAML_INCLUDE_DIR "${WAML_PACKAGE_ROOT}/include")
 
 file(GLOB OGA_LIBS "${OGA_LIB_DIR}/*.lib")
@@ -346,6 +381,7 @@ target_link_libraries(${PROJECT_NAME}
     d3d12
     dxgi
     d3dcompiler
+    bcrypt
 )
 
 # `onnxruntime-genai-cuda.dll` goes into a `tensorrtrtx/` subfolder so the

@@ -546,6 +546,9 @@ int main(int argc, char* argv[]) {
     }
   }
 
+  bool controller_success = false;
+  // Release controller-owned runtimes while their logging callbacks are valid.
+  {
   cli::SystemController controller(config_path, unpacker, output_dir, data_dir,
                                    skip_failed_prompts);
   controller.SetCSVExportPath(csv_export_path);
@@ -605,8 +608,9 @@ int main(int argc, char* argv[]) {
     }
   };
 
-  const bool controller_success =
-      controller.Run(logger, enumerate_only, device_id);
+  controller_success = controller.Run(logger, enumerate_only, device_id);
+  }
+  unpacker.reset();
 
   log4cxx::LogManager::shutdown();
   std::string pause_option_value =

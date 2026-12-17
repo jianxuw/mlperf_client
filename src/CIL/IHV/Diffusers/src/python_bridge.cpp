@@ -88,7 +88,7 @@ fs::path PythonBridge::ResolvePythonHome(const std::string& deps_dir,
   // builds. Apple is single-build (publishing embeds Python.framework, handled
   // by the caller), so MPS falls through to the plain deps_dir/python.
   std::string vendor_subdir;
-  if (backend == "RYZENAI")
+  if (backend == "RYZENAI" || backend == "AMDGPU")
     vendor_subdir = "amd";
   else if (backend == "CUDA")
     vendor_subdir = "nvidia";

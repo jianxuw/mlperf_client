@@ -1,4 +1,5 @@
 #include "image_executor.h"
+#include "image_model_path.h"
 
 #include <log4cxx/logger.h>
 
@@ -51,9 +52,16 @@ ImageExecutor::ImageExecutor(
 
   model_path_ = utils::NormalizePath(model_path_);
 
-  if (!fs::is_regular_file(model_path_)) {
+  // Keep failure results well formed even when package validation returns early.
+  benchmark_result_.execution_provider_name = ep_name;
+  benchmark_result_.ep_configuration = ep_config;
+  benchmark_result_.iterations = iterations;
+  benchmark_result_.benchmark_success = false;
+  benchmark_result_.duration = 0.0;
+  const std::string backend = ep_config.is_object() ? ep_config.value("backend", "") : "";
+  if (!IsSupportedImageModelPath(model_path_, ep_name, backend)) {
     benchmark_result_.error_message =
-        "Model path is not a file: " + model_path_;
+        "Model path is neither a model file nor a complete AMDGPU FLUX package: " + model_path_;
     status_ = Status::kFailed;
     return;
   }
@@ -63,12 +71,6 @@ ImageExecutor::ImageExecutor(
   for (const auto& path : input_paths_)
     benchmark_result_.data_file_names.push_back(
         utils::GetFileNameFromPath(path));
-
-  benchmark_result_.execution_provider_name = ep_name;
-  benchmark_result_.ep_configuration = ep_config;
-  benchmark_result_.iterations = iterations;
-  benchmark_result_.benchmark_success = false;
-  benchmark_result_.duration = 0.0;
 
   if (const std::string canonical =
           ExecutorLogger::ResolveCanonicalScenarioName(scenario_name);

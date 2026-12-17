@@ -1,4 +1,5 @@
 #include "llm_executor.h"
+#include "llm_paths.h"
 
 #include <log4cxx/logger.h>
 
@@ -62,8 +63,15 @@ LLMExecutor::LLMExecutor(
       tools_execution_(tools_execution) {
   benchmark_result_.scenario_name = scenario_name;
   benchmark_result_.model_base_name = model_base_name;
+  benchmark_result_.execution_provider_name = ep_name;
+  benchmark_result_.ep_configuration = ep_config;
+  benchmark_result_.iterations = iterations;
+  benchmark_result_.benchmark_success = false;
+  benchmark_result_.duration = 0.0;
+  benchmark_result_.results_verified = false;
 
   model_path_ = utils::NormalizePath(model_path_);
+  model_path_ = ResolveLlmModelAnchor(model_path_).string();
 
   if (!fs::is_regular_file(model_path_)) {
     benchmark_result_.error_message =
@@ -82,17 +90,10 @@ LLMExecutor::LLMExecutor(
         utils::GetFileNameFromPath(path));
   expected_tokens_ = data_provider->GetExpectedTokens();
 
-  benchmark_result_.execution_provider_name = ep_name;
-  benchmark_result_.ep_configuration = ep_config;
-  benchmark_result_.iterations = iterations;
-  benchmark_result_.benchmark_success = false;
-  benchmark_result_.duration = 0.0;
-  benchmark_result_.results_verified = false;
-
   std::string error;
 
   std::string tokenizer_parent_path =
-      fs::path(data_provider_->GetLLMTokenizerPath()).parent_path().string();
+      ResolveLlmTokenizerDirectory(data_provider_->GetLLMTokenizerPath()).string();
   try {
     tokenizer_ =
         std::make_unique<cil::tools::Tokenizer>(tokenizer_parent_path, error);

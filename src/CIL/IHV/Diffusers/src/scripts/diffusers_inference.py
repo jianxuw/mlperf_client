@@ -91,6 +91,7 @@ _BACKEND_TO_VENDOR = {
     "CUDA": "NVIDIA",
     "MPS": "APPLE",
     "RYZENAI": "AMD",
+    "AMDGPU": "AMDGPU",
 }
 
 
@@ -173,6 +174,8 @@ class ImageInference:
         dtype = vendor.normalize_dtype(vendor.default_dtype())
 
         cf = dict(component_files or {})
+        if backend_str == "AMDGPU":
+            cf["__device_id__"] = str(int(device_id or 0))
         if pipeline_class:
             cf["__pipeline_class__"] = pipeline_class
         if hf_base_id:
@@ -213,7 +216,7 @@ class ImageInference:
         return raw if isinstance(raw, dict) else {}
 
     def _warm_up(self, image_cfg: dict):
-        """One denoising step at the benchmark resolution."""
+        """Warm up at the benchmark resolution using a valid backend step count."""
         import time
         width = int(image_cfg.get("width") or 0)
         height = int(image_cfg.get("height") or 0)
@@ -224,7 +227,8 @@ class ImageInference:
         info = {"width": width, "height": height, "batch": batch}
         try:
             self.generate(
-                "warm-up", width=width, height=height, num_inference_steps=1,
+                "warm-up", width=width, height=height,
+                num_inference_steps=4 if self._vendor.backend == "amdgpu" else 1,
                 guidance_scale=float(image_cfg.get("guidance_scale", 1.0)),
                 seed=0, num_images_per_prompt=batch)
         except Exception as e:  # noqa: BLE001  warm-up is best effort
