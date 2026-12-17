@@ -220,6 +220,12 @@ void LLMInference::Init(const nlohmann::json& model_config,
     }
 
     if (oga_model_) {
+      if (device.ep == "AMDGPUExecutionProvider" || device.ep == "MIGraphXExecutionProvider") {
+        const auto loaded_ep = LoadedAmdGpuRuntimePath();
+        logger_(LogLevel::kInfo,
+                "MLPERF_AMDGPU_RUNTIME library=" + loaded_ep.string() +
+                " library_sha256=" + HashOgaRuntime(loaded_ep));
+      }
       const char* device_type_active = nullptr;
       CheckResult(OgaModelGetDeviceType(oga_model_, &device_type_active));
       std::string device_type_str(device_type_active);
