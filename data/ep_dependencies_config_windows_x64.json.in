@@ -92,7 +92,7 @@
     {
       "Name": "Diffusers",
       "Dependencies": [
-        { "Name": "RyzenAI-Runtime", "Condition": [ { "backend": "RYZENAI" }, { "device_vendor": "AMD" } ] }
+        { "Name": "RyzenAI-Runtime", "Condition": { "backend": "RYZENAI" } }
       ],
       "Files": [
         @MLPERF_DIFFUSERS_FILES_JSON@

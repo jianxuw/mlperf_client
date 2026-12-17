@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Windows.h>
+#include <memory>
 
 #include "../../IHV.h"  // Include IHV API definitions
 #include "base_inference_common.h"
@@ -11,6 +12,8 @@
 namespace cil {
 namespace IHV {
 namespace infer {
+
+struct DirectEpRegistration;
 
 class BaseInference : public cil::infer::BaseInferenceCommon {
  public:
@@ -29,6 +32,8 @@ class BaseInference : public cil::infer::BaseInferenceCommon {
       Ort::Env& env, const std::vector<std::pair<std::wstring, std::wstring>>&
                          execution_provider_paths);
   void AssignModelForDevices();
+  void ShutdownGenAiIfUnowned();
+  void VerifyDirectEpDependencies();
 
   DeviceListPtr device_enum_;
   std::string default_device_name_;
@@ -43,6 +48,7 @@ class BaseInference : public cil::infer::BaseInferenceCommon {
     std::optional<unsigned> directml_device_entry;
     std::optional<bool> is_descrete;
     std::optional<Ort::ConstEpDevice> ort_device;
+    uint32_t vendor_id = 0;
   };
 
   std::optional<std::vector<WinMLDevice>> winml_devices_;
@@ -59,6 +65,7 @@ class BaseInference : public cil::infer::BaseInferenceCommon {
   std::wstring ryzenai_ep_library_path_;
   std::vector<DLL_DIRECTORY_COOKIE> installed_ep_dll_dirs_;
   std::vector<HMODULE> preloaded_ep_dlls_;
+  std::shared_ptr<DirectEpRegistration> direct_ep_registration_;
 
   /// Cookie for the per-scenario DLL search-path entry the constructor
   /// optionally adds for the active backend (e.g. tensorrtrtx/). Released

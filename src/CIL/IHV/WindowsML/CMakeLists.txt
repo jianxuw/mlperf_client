@@ -20,6 +20,8 @@ set(MLPERF_OGA_CUDA_NUGET_PACKAGE "$ENV{MLPERF_OGA_CUDA_NUGET_PACKAGE}" CACHE FI
     "Optional local Microsoft.ML.OnnxRuntimeGenAI.Cuda .nupkg")
 set(MLPERF_WINML_NUGET_PACKAGE "$ENV{MLPERF_WINML_NUGET_PACKAGE}" CACHE FILEPATH
     "Optional local Microsoft.Windows.AI.MachineLearning .nupkg")
+option(MLPERF_WINDOWSML_BUILD_CONTRACT_TESTS
+    "Build model-free WindowsML vendor/path contract tests" OFF)
 
 # Define directories for ORT GenAI
 set(IHV_WIN_ML_BINARY_DIR ${CMAKE_BINARY_DIR}/IHV/WindowsML)
@@ -57,6 +59,7 @@ ExternalProject_Add(ihv_win_ml
         "-DMLPERF_OGA_NUGET_PACKAGE=${MLPERF_OGA_NUGET_PACKAGE}"
         "-DMLPERF_OGA_CUDA_NUGET_PACKAGE=${MLPERF_OGA_CUDA_NUGET_PACKAGE}"
         "-DMLPERF_WINML_NUGET_PACKAGE=${MLPERF_WINML_NUGET_PACKAGE}"
+        "-DMLPERF_WINDOWSML_BUILD_CONTRACT_TESTS:BOOL=${MLPERF_WINDOWSML_BUILD_CONTRACT_TESTS}"
 
     # Custom build command
     BUILD_COMMAND ${CMAKE_COMMAND} -E echo "Starting IHV WindowsML build for ${CMAKE_BUILD_TYPE}..."

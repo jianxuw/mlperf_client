@@ -34,3 +34,32 @@ static C API inventory; it does not establish native ABI, inference or unload
 success. Native build and the unchanged five-model benchmark matrix remain CI
 acceptance requirements. The previously observed OGA0.20/WinML2.4 results do not
 stand in for validation of this OGA0.20/WinML2.6 combination.
+
+## Retained fix-branch contracts
+
+Explicit `MLPERF_EP_LIBRARY_PATH` retains the external EP mode. It is checked
+before WinRT/catalog initialization and accepts only an existing absolute file
+with no reparse points along its path. The complete payload rejects duplicate
+DLL basenames, reparse points and loaded same-name dependencies from other paths.
+The canonical `AMDGPUExecutionProvider` registration occurs once while its shared
+registration owner is alive; switching between direct and installed/catalog
+mode requires a fresh process. Default installed/catalog package selection is
+retained when the variable is absent.
+
+LLM models and image sessions release before the final direct owner performs
+OGA shutdown, ORT unregister, Env release and a single owned FreeLibrary. It does
+not force-unload dependencies or call the OGA unregister API after shutdown,
+which would lazily recreate globals. Win32 cleanup errors are logged. These
+contracts do not establish that an additional direct-mode runtime benchmark has
+passed; the formal five-model matrix remains signed mode.
+
+Hardware filtering uses `Device().VendorId()` for real ORT devices, including
+DirectML, instead of adapter display-name substrings. Main's optional `ort_device`
+field is retained. Existing provider-only fallback entries retain explicit
+vendor IDs and do not become evidence that hardware was actually enumerated.
+
+Model-free Windows C++17 tests are available with
+`MLPERF_WINDOWSML_BUILD_CONTRACT_TESTS=ON`: `windowsml_vendor_id_test` and
+`windowsml_direct_paths_test`. They cover vendor constants and path admission;
+they do not load an EP or validate native inference/unload. They have not been
+compiled or run locally because no native compiler is available in this session.

@@ -12,7 +12,8 @@ def main():
     args = parser.parse_args()
     assert hashlib.sha256(args.package.read_bytes()).hexdigest() == '429f13b81f0add73172ea87671e33e24a6289832fa1cd8682e95173f17192709'
     root = Path(__file__).resolve().parents[1]
-    source = (root / 'src/CIL/IHV/WindowsML/src/LLM/llm_inference.cpp').read_text()
+    source = (root / 'src/CIL/IHV/WindowsML/src/LLM/llm_inference.cpp').read_text(encoding='utf-8')
+    source += (root / 'src/CIL/IHV/WindowsML/src/base_inference.cpp').read_text(encoding='utf-8')
     with zipfile.ZipFile(args.package) as package:
         header = package.read('build/native/include/ort_genai_c.h').decode()
         for suffix in ('onnxruntime-genai.dll', 'onnxruntime-genai.lib',

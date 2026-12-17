@@ -30,7 +30,7 @@ namespace fs = std::filesystem;
 
 namespace {
 const std::unordered_set<std::string> kEPConfigSetup = {
-    "DirectML", "OpenVINO", "NvTensorRtRtx", "RyzenAI", "AMDGPUExecutionProvider", "MIGraphXExecutionProvider"};
+    "DirectML", "OpenVINO", "NvTensorRtRtx", "RyzenAI", "AMDGPU", "AMDGPUExecutionProvider", "MIGraphXExecutionProvider"};
 std::mutex ryzenai_path_mutex;
 
 bool IsOrtProfilingRequested() {
@@ -220,7 +220,8 @@ void LLMInference::Init(const nlohmann::json& model_config,
     }
 
     if (oga_model_) {
-      if (device.ep == "AMDGPUExecutionProvider" || device.ep == "MIGraphXExecutionProvider") {
+      VerifyDirectEpDependencies();
+      if (device.ep == "AMDGPU" || device.ep == "AMDGPUExecutionProvider" || device.ep == "MIGraphXExecutionProvider") {
         const auto loaded_ep = LoadedAmdGpuRuntimePath();
         logger_(LogLevel::kInfo,
                 "MLPERF_AMDGPU_RUNTIME library=" + loaded_ep.string() +
@@ -465,6 +466,7 @@ const std::vector<int32_t>& LLMInference::Run(
       OgaDestroySequences(oga_benchmark_sequences_);
       oga_benchmark_sequences_ = 0;
     }
+    VerifyDirectEpDependencies();
   } catch (const std::exception& e) {
     error_message_ = e.what();
     output_data_.clear();
@@ -768,7 +770,7 @@ void LLMInference::SetupGenaiConfigForEP(const std::string& model_path) {
 LLMInference::~LLMInference() {
   Deinit();
 
-  OgaShutdown();
+  ShutdownGenAiIfUnowned();
 }
 
 }  // namespace infer
