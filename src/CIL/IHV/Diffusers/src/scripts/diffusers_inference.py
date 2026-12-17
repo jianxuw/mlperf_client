@@ -59,6 +59,30 @@ _silence_multiprocessing_for_embedded()
 
 import numpy as np
 
+
+def _configure_library_logging():
+    """Keep warnings/errors visible without library loading progress bars.
+
+    Respect explicit library verbosity settings used for diagnostics. This does
+    not filter Python warnings or redirect stdout/stderr, which could hide
+    useful dependency failures.
+    """
+    from diffusers.utils import logging as diffusers_logging
+    from transformers.utils import logging as transformers_logging
+    from huggingface_hub import logging as hub_logging
+    from huggingface_hub.utils import disable_progress_bars
+
+    for library, variable in (
+        (diffusers_logging, "DIFFUSERS_VERBOSITY"),
+        (transformers_logging, "TRANSFORMERS_VERBOSITY"),
+        (hub_logging, "HF_HUB_VERBOSITY"),
+    ):
+        if variable not in _os.environ:
+            library.set_verbosity_warning()
+    diffusers_logging.disable_progress_bar()
+    transformers_logging.disable_progress_bar()
+    disable_progress_bars()
+
 # backend ("CUDA"/"MPS") -> device_vendor ("NVIDIA"/"APPLE"). Today
 # backend uniquely picks the vendor; if a vendor ever owns more than
 # one backend (ROCm, DirectML, ...), the EP config will need a
@@ -67,6 +91,7 @@ _BACKEND_TO_VENDOR = {
     "CUDA": "NVIDIA",
     "MPS": "APPLE",
     "RYZENAI": "AMD",
+    "AMDGPU": "AMDGPU",
 }
 
 
@@ -101,6 +126,7 @@ class ImageInference:
         hf_base_id: str = "",
         optimizations_json: str = "",
         download_cache: str = None,
+        image_config: str = "",
     ):
         _silence_multiprocessing_for_embedded()
 
@@ -114,6 +140,7 @@ class ImageInference:
             if base in ("model_index.json", "config.json"):
                 model_path = _os.path.dirname(model_path)
 
+        _configure_library_logging()
         import runtimes  # noqa: F401  fires @register_runtime decorators
         import opts  # noqa: F401  fires @register_opt decorators
         from vendors import get_vendor
@@ -147,10 +174,14 @@ class ImageInference:
         dtype = vendor.normalize_dtype(vendor.default_dtype())
 
         cf = dict(component_files or {})
+        if backend_str == "AMDGPU":
+            cf["__device_id__"] = str(int(device_id or 0))
         if pipeline_class:
             cf["__pipeline_class__"] = pipeline_class
         if hf_base_id:
             cf["__hf_base_id__"] = hf_base_id
+
+        image_cfg = self._parse_image_config(image_config)
 
         cls = resolve_runtime(backend=vendor.backend)
         self._runtime = cls(
@@ -163,6 +194,7 @@ class ImageInference:
             quantization=quantization,
             component_files=cf,
             download_cache=download_cache,
+            image_config=image_cfg,
         )
 
         self._runtime.load()
@@ -170,6 +202,39 @@ class ImageInference:
         opt_specs = self._parse_optimizations(optimizations_json)
         self._runtime.apply_optimizations(opt_specs)
         log_component_devices(self._runtime.pipe)
+        return self._warm_up(image_cfg)
+
+    @staticmethod
+    def _parse_image_config(json_str: str) -> dict:
+        if not json_str:
+            return {}
+        import json
+        try:
+            raw = json.loads(json_str)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _warm_up(self, image_cfg: dict):
+        """Warm up at the benchmark resolution using a valid backend step count."""
+        import time
+        width = int(image_cfg.get("width") or 0)
+        height = int(image_cfg.get("height") or 0)
+        if width <= 0 or height <= 0:
+            return None
+        batch = int(image_cfg.get("num_images_per_prompt") or 1)
+        start = time.perf_counter()
+        info = {"width": width, "height": height, "batch": batch}
+        try:
+            self.generate(
+                "warm-up", width=width, height=height,
+                num_inference_steps=4 if self._vendor.backend == "amdgpu" else 1,
+                guidance_scale=float(image_cfg.get("guidance_scale", 1.0)),
+                seed=0, num_images_per_prompt=batch)
+        except Exception as e:  # noqa: BLE001  warm-up is best effort
+            info["error"] = f"{type(e).__name__}: {e}"
+        info["ms"] = round((time.perf_counter() - start) * 1000.0, 1)
+        return info
 
     @staticmethod
     def _parse_optimizations(json_str: str):
@@ -216,11 +281,9 @@ class ImageInference:
 
         seed_int = int(seed)
         if seed_int >= 0:
-            gpu_mode = (self._runtime.gpu_mode or "").strip().lower()
-            prefer_cpu = gpu_mode in (
-                "cpu_offload", "sequential_offload")
-            generator = self._vendor.make_generator(
-                seed_int, prefer_cpu=prefer_cpu)
+            # Always sample on the vendor's compute device (CUDA on NVIDIA),
+            # including the offload gpu_modes.
+            generator = self._vendor.make_generator(seed_int)
         else:
             generator = None
         run = RunSpec(

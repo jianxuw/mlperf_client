@@ -1,9 +1,14 @@
 #include "base_inference.h"
 #include "vendor_id.h"
-#include "ort_genai_c.h"
+#include "direct_ep_paths.h"
 
 #include <winrt/Windows.ApplicationModel.h>
+#include <winrt/Windows.Data.Xml.Dom.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Management.Deployment.h>
+#include <winrt/Windows.Networking.Connectivity.h>
+#include <winrt/Windows.Storage.h>
 #include <winrt/Windows.System.h>
 
 #include <algorithm>
@@ -11,13 +16,16 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
 #include <thread>
 
+#include "ep_selection.h"
+#include "ort_genai_c.h"
 #include "winrt/Microsoft.Windows.AI.MachineLearning.h"
-#include <winrt/Windows.Foundation.Collections.h>
 
 #define NOMINMAX
 // clang-format off
@@ -28,12 +36,25 @@
 
 namespace fs = std::filesystem;
 namespace winml = winrt::Microsoft::Windows::AI::MachineLearning;
+namespace connectivity = winrt::Windows::Networking::Connectivity;
 
 static std::string LowerCase(const std::string& input) {
   std::string out;
   std::transform(input.begin(), input.end(), std::back_inserter(out),
                  [](unsigned char c) { return std::tolower(c); });
   return out;
+}
+
+static bool HasInternetAccess() noexcept {
+  try {
+    const auto profile =
+        connectivity::NetworkInformation::GetInternetConnectionProfile();
+    return profile &&
+           profile.GetNetworkConnectivityLevel() ==
+               connectivity::NetworkConnectivityLevel::InternetAccess;
+  } catch (...) {
+    return true;
+  }
 }
 
 static std::string ConvertWideToUtf8(const std::wstring& wstr) {
@@ -113,9 +134,14 @@ void LogInstalledWinMLEPVersions(cil::Logger& logger_cb) {
   std::string cmd =
       std::string("powershell.exe -ExecutionPolicy Bypass -NoProfile ") +
       "-Command \"$ErrorActionPreference='SilentlyContinue'; "
-      "$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); "
-      "$pkgs = if ($isAdmin) { Get-AppxPackage -AllUsers } else { Get-AppxPackage }; "
-      "$pkgs = $pkgs | Where-Object { $_.Name -like 'MicrosoftCorporationII.WinML.*' } | Sort-Object Name; "
+      "$isAdmin = ([Security.Principal.WindowsPrincipal] "
+      "[Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security."
+      "Principal.WindowsBuiltInRole]::Administrator); "
+      "$pkgs = if ($isAdmin) { Get-AppxPackage -AllUsers } else { "
+      "Get-AppxPackage }; "
+      "$pkgs = $pkgs | Where-Object { $_.Name -like "
+      "'MicrosoftCorporationII.WinML.*' -or $_.Name -like 'Microsoft.WinML.*' "
+      "} | Sort-Object Name; "
       "foreach($p in $pkgs){ Write-Output ($p.Name + '|' + $p.Version) }\"";
 
   std::string out;
@@ -161,219 +187,331 @@ void LogInstalledWinMLEPVersions(cil::Logger& logger_cb) {
   }
 }
 
-// Outcome of the one-shot WinML runtime-activation + EP-registration phase;
-// the caller switches on it for a specific diagnostic.
-enum class EpInitOutcome {
-  kSuccess,          // Runtime activated and at least one EP registered.
-  kActivationFailed, // Self-contained WinML runtime failed to activate.
-  kNoEpRegistered,   // Runtime OK, but the catalog yielded no usable EPs.
-};
+using cil::IHV::WindowsMLProviderCandidate;
+using cil::IHV::WindowsMLProviderMap;
 
-static std::once_flag g_epRegistrationFlag;
-static EpInitOutcome g_epInitOutcome = EpInitOutcome::kActivationFailed;
-static std::mutex g_epModeMutex;
-static bool g_catalogUsed = false;
+static std::vector<WindowsMLProviderCandidate> ReadProviderManifest(
+    const winrt::Windows::ApplicationModel::Package& package,
+    const std::string& requested) {
+  const auto identity = package.Id();
+  using Architecture = winrt::Windows::System::ProcessorArchitecture;
+#if defined(_M_ARM64)
+  constexpr auto architecture = Architecture::Arm64;
+#else
+  constexpr auto architecture = Architecture::X64;
+#endif
+  if (identity.Architecture() != architecture &&
+      identity.Architecture() != Architecture::Neutral) {
+    return {};
+  }
 
-static EpInitOutcome EnsureAndRegisterEPs(Ort::Env& env, cil::Logger& logger) {
-  std::call_once(g_epRegistrationFlag, [&env, &logger]() {
-    // Self-contained WinML: the runtime is bundled and activated via RegFree
-    // WinRT — deliberately no MddBootstrap / WindowsAppRuntimeInstall.exe /
-    // containment workaround (those are WASDK framework APIs).
-    winrt::init_apartment();
+  const fs::path root(package.InstalledLocation().Path().c_str());
+  const auto manifest_file =
+      winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(
+          (root / L"AppxManifest.xml").wstring())
+          .get();
+  winrt::Windows::Data::Xml::Dom::XmlLoadSettings settings;
+  settings.ProhibitDtd(true);
+  settings.ResolveExternals(false);
+  const auto document =
+      winrt::Windows::Data::Xml::Dom::XmlDocument::LoadFromFileAsync(
+          manifest_file, settings)
+          .get();
+  const auto extensions =
+      document.SelectNodes(L"//*[local-name()='PackageExtension']");
+  const auto version = identity.Version();
+  const uint64_t number = (uint64_t{version.Major} << 48) |
+                          (uint64_t{version.Minor} << 32) |
+                          (uint64_t{version.Build} << 16) | version.Revision;
+  std::vector<WindowsMLProviderCandidate> candidates;
+  for (const auto& extension : extensions) {
+    const auto provider_name = extension.SelectSingleNode(
+        L"*[local-name()='Properties']/*[local-name()='ProviderName']");
+    const auto provider_path = extension.SelectSingleNode(
+        L"*[local-name()='Properties']/*[local-name()='ProviderPath']");
+    const auto public_folder =
+        extension.Attributes().GetNamedItem(L"PublicFolder");
+    const auto contract = extension.Attributes().GetNamedItem(L"Name");
+    if (!provider_name || !provider_path || !public_folder || !contract) {
+      continue;
+    }
+    WindowsMLProviderCandidate candidate{provider_name.InnerText().c_str(),
+                                         {},
+                                         winrt::to_string(identity.FullName()),
+                                         number,
+                                         contract.InnerText().c_str()};
+    if (!cil::IHV::MatchesRequestedWindowsMLProvider(candidate.name,
+                              requested) ||
+        !cil::IHV::IsCompatibleWindowsMLProvider(candidate)) {
+      continue;
+    }
+    candidate.library = (root / public_folder.InnerText().c_str() /
+                         provider_path.InnerText().c_str())
+                            .lexically_normal();
+    const auto relative = candidate.library.lexically_relative(root);
+    if (relative.empty() || relative.is_absolute() ||
+        *relative.begin() == L"..") {
+      throw std::runtime_error("Installed EP path escapes its package");
+    }
+    candidates.push_back(std::move(candidate));
+  }
+  return candidates;
+}
 
-    // Enumerate all certified EP packages; don't pre-filter on the name suffix.
-    // The trailing `.x.y` (e.g. ...WinML.AMD.NPU.EP.1.8) is the EP package
-    // version, not a WinML version.
-    auto catalog = winml::ExecutionProviderCatalog::GetDefault();
+static std::vector<WindowsMLProviderCandidate> DiscoverInstalledProviders(
+    const std::string& requested, cil::Logger& logger) {
+  std::vector<WindowsMLProviderCandidate> candidates;
+  winrt::Windows::Management::Deployment::PackageManager packages;
+  for (const auto& package : packages.FindPackagesForUser(L"")) {
+    const auto identity = package.Id();
+    const auto package_name = winrt::to_string(identity.Name());
+    if (!package_name.starts_with("Microsoft.WinML.") &&
+        !package_name.starts_with("MicrosoftCorporationII.WinML.")) {
+      continue;
+    }
+    try {
+      auto installed = ReadProviderManifest(package, requested);
+      candidates.insert(candidates.end(), installed.begin(), installed.end());
+    } catch (const winrt::hresult_error& error) {
+      logger(cil::LogLevel::kWarning, "Cannot inspect installed EP package " +
+                                          package_name + ": " +
+                                          winrt::to_string(error.message()));
+    }
+  }
+  return candidates;
+}
+
+static std::vector<WindowsMLProviderCandidate> RefreshCatalogProvidersImpl(
+    const std::string& requested, cil::Logger& logger) {
+  std::vector<WindowsMLProviderCandidate> candidates;
+  if (requested == "directml" || requested == "cpu") return candidates;
+  const auto catalog = winml::ExecutionProviderCatalog::GetDefault();
+  const auto providers = catalog.FindAllProviders();
+  const bool has_ryzenai_catalog_provider =
+      std::any_of(providers.begin(), providers.end(), [](const auto& provider) {
+        return provider.Name() == cil::IHV::ryzenai::kProviderName;
+      });
+  const bool has_amdgpu_catalog_provider = std::any_of(
+      providers.begin(), providers.end(), [](const auto& provider) {
+        return provider.Name() == cil::IHV::amdgpu::kProviderName;
+      });
+  winrt::Windows::Management::Deployment::PackageManager packages;
+  bool matched_provider = false;
+  for (const auto& provider : providers) {
+    const std::wstring name(provider.Name().c_str());
+    const bool ryzenai_acquisition =
+        cil::IHV::ryzenai::IsAcquisitionOnlyProvider(
+            name, requested, has_ryzenai_catalog_provider);
+    const bool amdgpu_acquisition =
+        cil::IHV::amdgpu::IsAcquisitionOnlyProvider(
+            name, requested, has_amdgpu_catalog_provider);
+    const bool acquisition_only = ryzenai_acquisition || amdgpu_acquisition;
+    if (!acquisition_only &&
+        !cil::IHV::MatchesRequestedWindowsMLProvider(name, requested)) {
+      continue;
+    }
+    matched_provider = true;
     logger(cil::LogLevel::kInfo,
-           "Initializing and registering certified EPs.");
-
-    auto get_package_name =
-        [](const winml::ExecutionProvider& p) -> std::wstring {
-      // Some providers (e.g. in-box ones not backed by an Appx framework)
-      // expose a default-constructed (null) PackageId. Dereferencing it would
-      // raise an SEH access violation in the WinRT consume template, which
-      // /EHsc does NOT translate into a C++ exception. Guard explicitly.
-      try {
-        auto pkg_id = p.PackageId();
-        if (!pkg_id) return {};
-        auto name = pkg_id.Name();
-        return std::wstring(name.c_str());
-      } catch (...) {
-        return {};
+           std::string(
+               ryzenai_acquisition
+                   ? "Preparing AMD package for RyzenAI with EnsureReadyAsync "
+                     "(acquisition only): "
+                   : amdgpu_acquisition
+                       ? "Preparing AMD GPU package with EnsureReadyAsync "
+                         "(MIGraphX acquisition only): "
+                       : "Preparing catalog EP with EnsureReadyAsync: ") +
+               winrt::to_string(name));
+    try {
+      const auto result = provider.EnsureReadyAsync().get();
+      if (result.Status() !=
+              winml::ExecutionProviderReadyResultState::Success ||
+          provider.ReadyState() != winml::ExecutionProviderReadyState::Ready) {
+        const auto extended_error = result.ExtendedError();
+        std::ostringstream message;
+        message << "Catalog EP acquisition failed: "
+                << winrt::to_string(result.DiagnosticText())
+                << " (extended error=0x" << std::hex << std::uppercase
+                << std::setw(8) << std::setfill('0')
+                << static_cast<uint32_t>(extended_error.value) << ')';
+        if (cil::IHV::ShouldFallbackFromCatalogReadyFailure(
+                HasInternetAccess(), extended_error.value)) {
+          throw cil::IHV::WindowsMLCatalogUnavailableError(message.str());
+        }
+        throw std::runtime_error(message.str());
       }
-    };
-
-    auto ready_state_str =
-        [](winml::ExecutionProviderReadyState s) -> const char* {
-      switch (s) {
-        case winml::ExecutionProviderReadyState::NotPresent:
-          return "NotPresent";
-        case winml::ExecutionProviderReadyState::NotReady:
-          return "NotReady";
-        case winml::ExecutionProviderReadyState::Ready:
-          return "Ready";
+    } catch (const winrt::hresult_error& error) {
+      throw cil::IHV::WindowsMLCatalogUnavailableError(
+          "WindowsML catalog call failed while preparing " +
+          winrt::to_string(name) + ": " + winrt::to_string(error.message()));
+    }
+    if (acquisition_only) {
+      if (ryzenai_acquisition) {
+        logger(cil::LogLevel::kInfo,
+               "AMD package prepared; VitisAI will not be registered. "
+               "Rescanning installed packages for RyzenAILight.");
+      } else {
+        logger(cil::LogLevel::kInfo,
+               "AMD GPU package prepared; MIGraphX will not be registered. "
+               "Rescanning installed packages for AMDGPU.");
       }
-      return "Unknown";
-    };
-
-    auto get_safe_name = [](const winml::ExecutionProvider& p) -> std::wstring {
-      try {
-        auto n = p.Name();
-        return std::wstring(n.c_str());
-      } catch (...) {
-        return {};
+      continue;
+    }
+    try {
+      const auto identity = provider.PackageId();
+      const fs::path library(provider.LibraryPath().c_str());
+      if (!identity || library.empty()) continue;
+      logger(cil::LogLevel::kInfo,
+             "Catalog EP candidate: " + winrt::to_string(name) + " from " +
+                 winrt::to_string(identity.FullName()) + " at " +
+                 winrt::to_string(library.wstring()));
+      const auto package =
+          packages.FindPackageForUser(L"", identity.FullName());
+      if (!package) continue;
+      for (auto& candidate : ReadProviderManifest(package, requested)) {
+        if (candidate.name == name &&
+            fs::equivalent(candidate.library, library)) {
+          candidates.push_back(std::move(candidate));
+        }
       }
-    };
+    } catch (const winrt::hresult_error& error) {
+      throw std::runtime_error(
+          "Catalog EP candidate unavailable for " + winrt::to_string(name) +
+          ": " + winrt::to_string(error.message()) +
+          "; set WindowsML skip_catalog=true to use installed packages "
+          "without acquisition");
+    } catch (const std::exception& error) {
+      throw std::runtime_error(
+          "Catalog EP candidate unavailable for " + winrt::to_string(name) +
+          ": " + error.what() +
+          "; set WindowsML skip_catalog=true to use installed packages "
+          "without acquisition");
+    }
+  }
+  if (!requested.empty() && !matched_provider) {
+    throw std::runtime_error(
+        "The WindowsML catalog has no matching provider; set WindowsML "
+        "skip_catalog=true to use installed packages without acquisition");
+  }
+  return candidates;
+}
 
-    auto get_safe_path = [](const winml::ExecutionProvider& p) -> std::wstring {
-      try {
-        auto p_str = p.LibraryPath();
-        return std::wstring(p_str.c_str());
-      } catch (...) {
-        return {};
+static std::vector<WindowsMLProviderCandidate> RefreshCatalogProviders(
+    const std::string& requested, cil::Logger& logger) {
+  try {
+    return RefreshCatalogProvidersImpl(requested, logger);
+  } catch (const winrt::hresult_error& error) {
+    throw cil::IHV::WindowsMLCatalogUnavailableError(
+        "WindowsML catalog is unavailable: " +
+        winrt::to_string(error.message()));
+  }
+}
+
+static void PreloadLegacyAmdGpuRuntime(const fs::path& library,
+                                       cil::Logger& logger,
+                                       std::vector<HMODULE>& dlls) {
+  static constexpr const wchar_t* backends[] = {
+      L"hipgpu.dll", L"directx-backend.dll", L"hip-backend.dll",
+      L"migraphx-backend.dll"};
+
+  const auto directory = library.parent_path();
+  // HIP 7.14 loads these siblings by name, which bypasses AddDllDirectory
+  // under the hardened process search policy. Newer runtimes do not need it.
+  if (!fs::is_regular_file(directory / L"amd_comgr0714.dll")) return;
+  logger(cil::LogLevel::kInfo,
+         "Preloading legacy HIP 7.14 AMDGPU backends from " +
+             winrt::to_string(directory.wstring()));
+  constexpr DWORD load_flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                               LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+  const auto first = dlls.size();
+  for (const auto* backend : backends) {
+    const auto path = directory / backend;
+    if (!fs::is_regular_file(path)) continue;
+    const auto dll = LoadLibraryExW(path.c_str(), nullptr, load_flags);
+    if (!dll) {
+      const auto error = GetLastError();
+      while (dlls.size() > first) {
+        FreeLibrary(dlls.back());
+        dlls.pop_back();
       }
-    };
+      throw std::runtime_error(
+          std::format("Cannot preload AMDGPU dependency {}: 0x{:08X}",
+                      winrt::to_string(path.wstring()), error));
+    }
+    dlls.push_back(dll);
+  }
+}
 
-    // First pass — enumerate everything the catalog reports so we have a
-    // ground-truth log to triage from when registration produces zero ready
-    // EPs.
-    auto all_providers = catalog.FindAllProviders();
-    logger(cil::LogLevel::kInfo, std::string("Catalog reports ") +
-                                     std::to_string(all_providers.size()) +
-                                     " provider(s).");
-    for (auto const& p : all_providers) {
-      std::wstring pkg = get_package_name(p);
-      std::wstring nm = get_safe_name(p);
-      std::wstring pth = get_safe_path(p);
-      winml::ExecutionProviderReadyState rs =
-          winml::ExecutionProviderReadyState::NotPresent;
-      try {
-        rs = p.ReadyState();
-      } catch (...) {
+static std::vector<std::pair<std::wstring, std::wstring>> RegisterSelectedEPs(
+    const WindowsMLProviderMap& selected, const std::string& requested,
+    bool installed_only, cil::Logger& logger,
+    std::vector<DLL_DIRECTORY_COOKIE>& search_directories,
+    std::vector<HMODULE>& preloaded_dlls) {
+  static std::mutex registration_mutex;
+  static std::map<std::wstring, std::wstring> registered_paths;
+  std::lock_guard registration_lock(registration_mutex);
+  std::vector<std::pair<std::wstring, std::wstring>> paths;
+  for (const auto& [name, provider] : selected) {
+    try {
+      if (!fs::is_regular_file(provider.library)) {
+        throw std::runtime_error("Selected EP library is missing: " +
+                                 provider.library.string());
+      }
+      const auto path = provider.library.wstring();
+      const auto registered = registered_paths.find(name);
+      if (registered != registered_paths.end() && registered->second != path) {
+        throw std::runtime_error(
+            "A different EP library is already registered; restart the "
+            "process to change providers");
+      }
+      const auto cookie =
+          AddDllDirectory(provider.library.parent_path().c_str());
+      if (!cookie) {
+        throw std::runtime_error("Cannot add selected EP DLL directory");
+      }
+      search_directories.push_back(cookie);
+      if (name == cil::IHV::amdgpu::kProviderName) {
+        PreloadLegacyAmdGpuRuntime(provider.library, logger,
+                                   preloaded_dlls);
       }
       logger(cil::LogLevel::kInfo,
-             std::string("  EP: name='") + ConvertWideToUtf8(nm) + "' pkg='" +
-                 ConvertWideToUtf8(pkg) + "' state=" + ready_state_str(rs) +
-                 " path='" + ConvertWideToUtf8(pth) + "'");
-    }
-
-    // Single registration loop: EnsureReady → TryRegister → capture path →
-    // register library with the temp OrtEnv, all on the same provider
-    // object. `found_ready_ep` is driven by the *actual* TryRegister result
-    // so the outcome reported to the caller matches reality. Each EP is
-    // registered inline because `ReadyState()` / `LibraryPath()` are not
-    // guaranteed stable across separate `FindAllProviders()` snapshots.
-    bool found_ready_ep = false;
-    for (auto const& p : all_providers) {
-      std::wstring nm = get_safe_name(p);
-      const std::string nm_utf8 = ConvertWideToUtf8(nm);
-#if !MLPERF_WINDOWSML_ENABLE_MIGRAPHX
-      // MIGraphX EP is non-functional in the certified WinML EP catalog
-      // though the catalog surfaces it on AMD; skip it. Re-enable via
-      // MLPERF_WINDOWSML_ENABLE_MIGRAPHX.
-      if (nm == L"MIGraphXExecutionProvider") {
+             std::string(installed_only
+                             ? "Installed-only mode: using installed EP "
+                             : "Using newest compatible EP ") +
+                 winrt::to_string(name) + " from " + provider.package + " at " +
+                 winrt::to_string(path));
+      if (registered == registered_paths.end()) {
         logger(cil::LogLevel::kInfo,
-               std::string("Skipping MIGraphX EP (disabled at build time; "
-                           "set MLPERF_WINDOWSML_ENABLE_MIGRAPHX=ON to "
-                           "enable): ") +
-                   nm_utf8);
-        continue;
+               "Registering EP library with OrtEnv: " + winrt::to_string(name) +
+                   " at " + winrt::to_string(path));
+        OgaRegisterExecutionProviderLibrary(winrt::to_string(name).c_str(),
+                                            winrt::to_string(path).c_str());
+        registered_paths.emplace(name, path);
       }
-#endif
-      try {
-        auto rs_before = p.ReadyState();
-        // EnsureReadyAsync is needed for both NotPresent (package missing) and
-        // NotReady (package installed but EP not activated). The catalog
-        // returns NotReady when the EP needs activation/preparation before
-        // it can be registered.
-        if (rs_before != winml::ExecutionProviderReadyState::Ready) {
-          logger(cil::LogLevel::kInfo,
-                 std::string("EnsureReadyAsync starting for EP '") + nm_utf8 +
-                     "' (current state=" + ready_state_str(rs_before) + ")");
-          p.EnsureReadyAsync().get();
-          logger(cil::LogLevel::kInfo,
-                 std::string("EnsureReadyAsync completed for EP '") + nm_utf8 +
-                     "' new state=" + ready_state_str(p.ReadyState()));
-        }
-        const bool try_register_ok = p.TryRegister();
-        logger(cil::LogLevel::kInfo,
-               std::string("TryRegister for EP '") + nm_utf8 + "' returned " +
-                   (try_register_ok ? "true" : "false") +
-                   " state=" + ready_state_str(p.ReadyState()));
-        if (!try_register_ok) continue;
-
-        // EP is registered system-wide. Now make it available to the temp
-        // OrtEnv so device enumeration via GetEpDevices() works for this
-        // constructor's scope. This step is best-effort — failure here does
-        // NOT invalidate the EP for other parts of the runtime.
-        std::wstring path = get_safe_path(p);
-        if (nm.empty() || path.empty()) {
-          logger(cil::LogLevel::kWarning,
-                 std::string("EP registered but name/path empty after "
-                             "TryRegister: name='") +
-                     nm_utf8 + "' path='" + ConvertWideToUtf8(path) + "'");
-          found_ready_ep = true;  // TryRegister succeeded — still counts.
-          continue;
-        }
-        try {
-          const std::string utf8_path = ConvertWideToUtf8(path);
-          logger(cil::LogLevel::kInfo, "Registering EP library with OrtEnv: " +
-                                           nm_utf8 + " at " + utf8_path);
-          env.RegisterExecutionProviderLibrary(nm_utf8.c_str(), path);
-        } catch (const std::exception& e) {
-          logger(cil::LogLevel::kWarning,
-                 std::string(
-                     "RegisterExecutionProviderLibrary failed (best effort) "
-                     "for '") +
-                     nm_utf8 + "': " + e.what());
-        }
-        // The AMD GPU package is one plugin under two catalog names, and
-        // models reference either. Register the other name only after
-        // TryRegister succeeded. ORT keys registrations by name.
-        static const std::map<std::string, std::string> kAmdGpuAliases = {
-            {"AMDGPUExecutionProvider", "MIGraphXExecutionProvider"},
-            {"MIGraphXExecutionProvider", "AMDGPUExecutionProvider"}};
-        if (auto alias = kAmdGpuAliases.find(nm_utf8);
-            alias != kAmdGpuAliases.end()) {
-          try {
-            env.RegisterExecutionProviderLibrary(alias->second.c_str(), path);
-            logger(cil::LogLevel::kInfo,
-                   "Also registered the same library as " + alias->second);
-          } catch (const std::exception& e) {
-            logger(cil::LogLevel::kInfo,
-                   "Alias registration for " + alias->second +
-                       " skipped: " + e.what());
-          }
-        }
-        found_ready_ep = true;
-      } catch (const std::exception& e) {
-        logger(cil::LogLevel::kWarning,
-               std::string("EP registration failed for '") + nm_utf8 +
-                   "': " + e.what());
-      }
+      paths.emplace_back(name, path);
+    } catch (const std::exception& error) {
+      const auto message = "Selected EP " + provider.package +
+                           " failed: " + error.what() +
+                           "; an older EP will not be substituted";
+      if (!requested.empty()) throw std::runtime_error(message);
+      logger(cil::LogLevel::kWarning, message);
     }
-
-    logger(cil::LogLevel::kInfo,
-           std::string("WinML EP registration complete. Any EP registered: ") +
-               (found_ready_ep ? "yes" : "no"));
-
-    LogInstalledWinMLEPVersions(logger);
-
-    g_epInitOutcome = found_ready_ep ? EpInitOutcome::kSuccess
-                                     : EpInitOutcome::kNoEpRegistered;
-  });
-
-  return g_epInitOutcome;
+  }
+  if (paths.empty() && !requested.empty() && requested != "directml" &&
+      requested != "cpu") {
+    throw std::runtime_error(
+        "No compatible installed WindowsML EP matches the requested provider");
+  }
+  return paths;
 }
 
 namespace cil {
 namespace IHV {
 namespace infer {
 
-// OGA 0.16.0 exposes registration on Generators::GetOrtEnv(). Keep that
-// registration, our enumeration environment, and dependency directories alive
-// until the final model/session using this payload has been destroyed.
+static std::mutex g_epModeMutex;
+static bool g_catalogUsed = false;
+static bool g_directUsed = false;
+
 struct DirectEpRegistration {
   fs::path path;
   Ort::Env env{ORT_LOGGING_LEVEL_ERROR, "MLPerfDirectEP"};
@@ -455,16 +593,10 @@ struct DirectEpRegistration {
           "Loaded direct EP DLL identity differs from requested path.");
     }
     logger(LogLevel::kInfo, "MLPERF direct EP loaded: " + path.string());
-#if MLPERF_WINDOWSML_DIRECT_EP_SUPPORTED
     oga_registration_attempted = true;
     OgaRegisterExecutionProviderLibrary(kRegistrationName,
                                         path.string().c_str());
     oga_registered = true;
-#else
-    throw std::runtime_error(
-        "This GenAI package lacks the direct EP registration API. Use the "
-        "supported x64 GenAI 0.16.0 runtime.");
-#endif
 
     // The bundled IHV and GenAI import the same onnxruntime.dll. CreateEnv
     // returns that runtime's shared environment, so the OGA call above also
@@ -534,11 +666,16 @@ struct DirectEpRegistration {
     cleanup("Direct EP environment release",
             [this] { env = Ort::Env(nullptr); });
     if (module) {
-      cleanup("Direct EP module release", [this] { ::FreeLibrary(module); });
+      cleanup("Direct EP module release", [this] {
+        if (!::FreeLibrary(module)) throw std::runtime_error("FreeLibrary failed");
+        module = nullptr;
+      });
     }
     for (const auto cookie : directories) {
       cleanup("Direct EP dependency directory release",
-              [cookie] { ::RemoveDllDirectory(cookie); });
+              [cookie] {
+                if (!::RemoveDllDirectory(cookie)) throw std::runtime_error("RemoveDllDirectory failed");
+              });
     }
   }
 };
@@ -553,23 +690,13 @@ static std::shared_ptr<DirectEpRegistration> AcquireDirectEp(
         "Catalog EP discovery already ran. Direct EP requires a fresh "
         "process.");
   }
-  if (!requested.is_absolute() || !fs::is_regular_file(requested)) {
-    throw std::runtime_error(
-        "MLPERF_EP_LIBRARY_PATH must name an existing absolute DLL path.");
-  }
-  for (auto part = requested; !part.empty(); part = part.parent_path()) {
-    if (::GetFileAttributesW(part.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) {
-      throw std::runtime_error(
-          "MLPERF_EP_LIBRARY_PATH contains a reparse point.");
-    }
-    if (part == part.root_path()) break;
-  }
-  const auto path = fs::canonical(requested);
+  const auto path = ValidateDirectEpPath(requested);
   if (g_directEp && !fs::equivalent(g_directEp->path, path)) {
     throw std::runtime_error(
         "Another direct EP payload is active in this process.");
   }
   if (!g_directEp) {
+    g_directUsed = true;
     auto registration = std::make_shared<DirectEpRegistration>(path, logger);
     registration->Register();
     g_directEp = std::move(registration);
@@ -580,24 +707,21 @@ static std::shared_ptr<DirectEpRegistration> AcquireDirectEp(
 BaseInference::BaseInference(
     const std::string& model_path, const std::string& model_name,
     const std::string& ep_name, const std::string& deps_dir,
-    const WindowsMLExecutionProviderSettings& ep_settings, cil::Logger logger)
+    const WindowsMLExecutionProviderSettings& ep_settings, cil::Logger logger,
+    bool image_mode)
     : BaseInferenceCommon(model_path, model_name, logger),
       ep_settings_(ep_settings),
       ep_name_(ep_name),
-      deps_dir_(deps_dir) {
+      deps_dir_(deps_dir),
+      image_mode_(image_mode) {
   SetDeviceType(ep_settings.GetDeviceType());
 
-  // OGA 0.14.0's `onnxruntime-genai-cuda.dll` runs an unconditional CUDA
-  // probe at OgaCreateModel time regardless of which EP the model targets.
-  // On dual-GPU systems (e.g. Intel iGPU + NVIDIA dGPU) this probe finding
-  // a usable `cudart64_12.dll` flips OGA into CUDA mode and breaks
-  // OpenVINO execution. To prevent that, the CUDA DLLs are staged into a
-  // `tensorrtrtx/` subfolder which is NOT on the loader search path by
-  // default — only NvTensorRtRtx scenarios add this subfolder here, and
-  // the cookie is released in the destructor so any subsequent non-NV
-  // scenario in the same process starts clean. AddDllDirectory does NOT
-  // recurse into subdirectories — that is the lever this isolation
-  // depends on.
+  // The GenAI CUDA sidecar is needed only for NvTensorRtRtx. Keep it in a
+  // `tensorrtrtx/` subfolder outside the default loader search path so non-NV
+  // scenarios cannot initialize it. NvTensorRtRtx scenarios add the folder
+  // here, and the destructor releases the cookie before another scenario can
+  // run in the same process. AddDllDirectory does not recurse into
+  // subdirectories, which provides the isolation.
   {
     const auto device_ep = LowerCase(ep_settings_.GetDeviceEP());
     if (device_ep == "nvtensorrtrtx") {
@@ -615,146 +739,125 @@ BaseInference::BaseInference(
       } else {
         logger_(LogLevel::kWarning,
                 std::string("tensorrtrtx/ subfolder missing under ") +
-                    deps_dir_ + " — NV deps download may have failed.");
+                    deps_dir_ + " - NV deps download may have failed.");
       }
     }
   }
 
   if (ep_name_.find("WindowsML") != std::string::npos) {
-    const auto direct_path = _wgetenv(L"MLPERF_EP_LIBRARY_PATH");
-    if (direct_path && *direct_path) {
-      try {
+    try {
+      const auto direct_path = _wgetenv(L"MLPERF_EP_LIBRARY_PATH");
+      if (direct_path && *direct_path) {
         direct_ep_registration_ = AcquireDirectEp(direct_path, logger_);
         DetectWindowsMLDevices(direct_ep_registration_->env, {});
-        if (!winml_devices_.has_value() || winml_devices_->empty()) {
-          SetErrorMessage(
-              "The direct EP reported no matching WindowsML device.");
-        }
-      } catch (const std::exception& error) {
-        SetErrorMessage("Direct EP initialization failed: " +
-                        std::string(error.what()));
-      }
-      return;
-    }
-    {
-      std::lock_guard lock(g_epModeMutex);
-      if (g_directEp) {
-        SetErrorMessage(
-            "A direct EP is active. Catalog mode requires a fresh process.");
+        if (!winml_devices_.has_value() || winml_devices_->empty())
+          SetErrorMessage("The direct EP reported no matching WindowsML device.");
         return;
       }
-      g_catalogUsed = true;
-    }
-    Ort::Env env(ORT_LOGGING_LEVEL_ERROR, "OGA");
+      {
+        std::lock_guard lock(g_epModeMutex);
+        if (g_directUsed)
+          throw std::runtime_error("A direct EP has been used. Installed/catalog mode requires a fresh process.");
+        g_catalogUsed = true;
+      }
+      winrt::init_apartment();
+      // Images run their own ORT sessions, so they keep the environment alive.
+      Ort::Env local_env{nullptr};
+      if (image_mode_)
+        image_env_ = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "WindowsML");
+      else
+        local_env = Ort::Env(ORT_LOGGING_LEVEL_ERROR, "OGA");
+      Ort::Env& env = image_mode_ ? *image_env_ : local_env;
+      const bool installed_only = ep_settings_.SkipCatalog();
+      const auto requested = LowerCase(ep_settings_.GetDeviceEP());
+      logger_(LogLevel::kInfo,
+              installed_only
+                  ? "Installed-only mode: catalog EP installation disabled."
+                  : "Refreshing catalog EPs before selecting the newest "
+                    "compatible packages.");
+      const auto selected = cil::IHV::SelectWindowsMLProviders(
+          installed_only,
+          [&] { return DiscoverInstalledProviders(requested, logger_); },
+          [&] { return RefreshCatalogProviders(requested, logger_); },
+          [&](const std::string& error) {
+            logger_(LogLevel::kWarning,
+                    "WindowsML catalog refresh is unavailable; using the "
+                    "highest compatible installed EP, which may not be the "
+                    "newest published version. Catalog error: " +
+                        error);
+          });
+      const auto execution_provider_paths = RegisterSelectedEPs(
+          selected, requested, installed_only, logger_, installed_ep_dll_dirs_,
+          preloaded_ep_dlls_);
+      LogInstalledWinMLEPVersions(logger_);
+      ryzenai_ep_library_path_ =
+          ryzenai::GetLibraryPath(execution_provider_paths);
 
-    switch (EnsureAndRegisterEPs(env, logger_)) {
-      case EpInitOutcome::kSuccess:
-        logger_(LogLevel::kInfo, "Execution Providers are ready.");
-        break;
-      case EpInitOutcome::kActivationFailed:
-        // Self-contained WinML activation failed (RegFree WinRT, or OS
-        // predates the minimum).
-        logger_(LogLevel::kError,
-                "WindowsML runtime failed to activate (self-contained).");
-        SetErrorMessage(
-            "WindowsML failed to initialize: the self-contained Windows ML "
-            "runtime could not be activated.\n"
-            "Minimum required OS: Windows 10 build 18362 (19H1) or later.\n"
-            "Ensure the Windows ML runtime DLLs "
-            "(Microsoft.Windows.AI.MachineLearning.dll, onnxruntime.dll, "
-            "DirectML.dll) were downloaded next to IHV_WindowsML.dll and "
-            "were not blocked.\n"
-            "Also install: Microsoft Visual C++ Redistributable (x64).");
-        return;
-      case EpInitOutcome::kNoEpRegistered: {
-        // Windows App Runtime is fine; the catalog just yielded no certified
-        // vendor EP. The in-box DirectML EP needs no catalog package, so a
-        // DirectML scenario can still run — fall through to device detection.
-        // Any other EP genuinely cannot run without its vendor package.
-        const std::string device_ep = LowerCase(ep_settings_.GetDeviceEP());
-        if (device_ep == "directml") {
-          logger_(LogLevel::kWarning,
-                  "No certified WindowsML EP registered; falling back to the "
-                  "in-box DirectML EP.");
-          break;
+      DetectWindowsMLDevices(env, execution_provider_paths);
+      if (!winml_devices_.has_value() || winml_devices_->empty()) {
+        const std::string& requested_ep = ep_settings_.GetDeviceEP();
+        const std::string& requested_type = ep_settings_.GetDeviceType();
+        const std::string& requested_vendor = ep_settings_.GetDeviceVendor();
+        std::string msg = "No WindowsML device matches the requested scenario";
+        if (!requested_ep.empty() || !requested_type.empty() ||
+            !requested_vendor.empty()) {
+          msg += " (";
+          bool first = true;
+          auto add = [&](const char* key, const std::string& value) {
+            if (value.empty()) return;
+            if (!first) msg += ", ";
+            msg += key;
+            msg += "='";
+            msg += value;
+            msg += "'";
+            first = false;
+          };
+          add("EP", requested_ep);
+          add("type", requested_type);
+          add("vendor", requested_vendor);
+          msg += ")";
         }
-        logger_(LogLevel::kError,
-                "No certified WindowsML execution providers were registered.");
-        SetErrorMessage(
-            "No certified WindowsML execution providers were registered on "
-            "this system.\n"
-            "Install a WinML execution provider package matching your "
-            "hardware vendor (AMD / Intel / Qualcomm / NVIDIA) via the "
-            "Microsoft Store, then retry.");
-        return;
+        msg +=
+            ". The corresponding hardware or vendor EP is not available on "
+            "this system. Skip this scenario or run it on a machine with the "
+            "required EP/hardware.";
+        SetErrorMessage(msg);
       }
+    } catch (const winrt::hresult_error& error) {
+      SetErrorMessage("WindowsML EP initialization failed: " +
+                      winrt::to_string(error.message()));
+    } catch (const std::exception& error) {
+      SetErrorMessage("WindowsML EP initialization failed: " +
+                      std::string(error.what()));
     }
-
-    auto allProviders =
-        winml::ExecutionProviderCatalog::GetDefault().FindAllProviders();
-
-    std::vector<std::pair<std::wstring, std::wstring>> execution_provider_paths;
-    execution_provider_paths.reserve(allProviders.size());
-    for (auto const& p : allProviders) {
-      if (p.ReadyState() == winml::ExecutionProviderReadyState::Ready) {
-        std::wstring name = p.Name().c_str();
-        std::wstring path = p.LibraryPath().c_str();
-        if (!name.empty() && !path.empty()) {
-#if !MLPERF_WINDOWSML_ENABLE_MIGRAPHX
-          // Suppress MIGraphX even if another process left it Ready system-
-          // wide, so DetectWindowsMLDevices never sees it. Matches the gate
-          // in EnsureAndRegisterEPs above.
-          if (name == L"MIGraphXExecutionProvider") continue;
-#endif
-          execution_provider_paths.emplace_back(std::move(name),
-                                                std::move(path));
-        }
-      }
-    }
-
-    DetectWindowsMLDevices(env, execution_provider_paths);
-    if (!winml_devices_.has_value() || winml_devices_.value().empty()) {
-      // EPs are registered fine; we just couldn't find a device matching
-      // the requested EP/type/vendor. Name them explicitly so the failure
-      // doesn't masquerade as a system-wide WinML problem. (E.g. an
-      // NvTensorRtRtx request on a system with no NVIDIA hardware lands
-      // here.)
-      const std::string& requested_ep = ep_settings_.GetDeviceEP();
-      const std::string& requested_type = ep_settings_.GetDeviceType();
-      const std::string& requested_vendor = ep_settings_.GetDeviceVendor();
-      std::string msg = "No WindowsML device matches the requested scenario";
-      if (!requested_ep.empty() || !requested_type.empty() ||
-          !requested_vendor.empty()) {
-        msg += " (";
-        bool first = true;
-        auto add = [&](const char* key, const std::string& val) {
-          if (val.empty()) return;
-          if (!first) msg += ", ";
-          msg += key;
-          msg += "='";
-          msg += val;
-          msg += "'";
-          first = false;
-        };
-        add("EP", requested_ep);
-        add("type", requested_type);
-        add("vendor", requested_vendor);
-        msg += ")";
-      }
-      msg +=
-          ". The corresponding hardware or vendor EP is not available on "
-          "this system. Skip this scenario or run it on a machine with the "
-          "required EP/hardware.";
-      SetErrorMessage(msg);
+    // A failed image setup must not hand out a half-initialized environment.
+    if (image_mode_ && !GetErrorMessage().empty()) {
+      winml_devices_ = std::vector<WinMLDevice>{};
+      image_env_.reset();
     }
   }
 }
 
 BaseInference::~BaseInference() {
+  // Derived inference destructors have released all sessions and models.
+  winml_devices_.reset();
+  image_env_.reset();
   {
     std::lock_guard lock(g_epModeMutex);
     direct_ep_registration_.reset();
-    if (g_directEp && g_directEp.use_count() == 1) g_directEp.reset();
+    if (g_directEp && g_directEp.use_count() == 1) {
+      // The first enumeration owner's callback may already be gone.
+      // Use the final owner's still-live callback for normal RAII cleanup.
+      g_directEp->logger.swap(logger_);
+      g_directEp.reset();
+    }
+  }
+  for (auto it = preloaded_ep_dlls_.rbegin();
+       it != preloaded_ep_dlls_.rend(); ++it) {
+    ::FreeLibrary(*it);
+  }
+  for (const auto cookie : installed_ep_dll_dirs_) {
+    ::RemoveDllDirectory(cookie);
   }
   if (ep_dll_dir_cookie_) {
     ::RemoveDllDirectory(ep_dll_dir_cookie_);
@@ -762,16 +865,6 @@ BaseInference::~BaseInference() {
   }
   // Intentionally not calling winrt::uninit_apartment() to keep apartment
   // alive across multiple BaseInference lifetimes and avoid teardown races.
-}
-
-void BaseInference::ShutdownGenAiIfUnowned() {
-  std::lock_guard lock(g_epModeMutex);
-  if (!g_directEp) OgaShutdown();
-}
-
-void BaseInference::VerifyDirectEpDependencies() {
-  if (direct_ep_registration_)
-    direct_ep_registration_->VerifyLoadedDependencies();
 }
 
 const API_IHV_DeviceList_t* const BaseInference::EnumerateDevices() {
@@ -819,6 +912,27 @@ const API_IHV_DeviceList_t* const BaseInference::EnumerateDevices() {
   return device_enum_.get();
 }
 
+Ort::Env& BaseInference::GetOrtEnv() {
+  if (direct_ep_registration_) {
+    VerifyDirectEpDependencies();
+    return direct_ep_registration_->env;
+  }
+  if (!image_env_)
+    throw std::runtime_error(GetErrorMessage().empty()
+                                 ? "WindowsML environment is unavailable."
+                                 : GetErrorMessage());
+  return *image_env_;
+}
+
+void BaseInference::ShutdownGenAiIfUnowned() {
+  std::lock_guard lock(g_epModeMutex);
+  if (!g_directEp) OgaShutdown();
+}
+
+void BaseInference::VerifyDirectEpDependencies() {
+  if (direct_ep_registration_) direct_ep_registration_->VerifyLoadedDependencies();
+}
+
 void BaseInference::DetectWindowsMLDevices(
     Ort::Env& env, const std::vector<std::pair<std::wstring, std::wstring>>&
                        execution_provider_paths) {
@@ -829,29 +943,27 @@ void BaseInference::DetectWindowsMLDevices(
 #endif
 
   auto device_vendor = LowerCase(ep_settings_.GetDeviceVendor());
-  auto device_ep = LowerCase(ep_settings_.GetDeviceEP());
+  auto device_ep = cil::IHV::CanonicalWindowsMLProviderName(
+      ep_settings_.GetDeviceEP());
 
   static const std::map<std::string, std::string> ep_aliases = {
       {"CPUExecutionProvider", "CPU"},
       {"OpenVINOExecutionProvider", "OpenVINO"},
       {"QNNExecutionProvider", "QNN"},
-      {"VitisAIExecutionProvider", "VitisAI"},
       {"RyzenAILightExecutionProvider", "RyzenAI"},
       {"NvTensorRTRTXExecutionProvider", "NvTensorRtRtx"},
+      {"AMDGPUExecutionProvider", "AMDGPU"},
       {"DmlExecutionProvider", "DirectML"}};
 
-  // The AMD GPU EP has no alias: its catalog name is what scenarios request,
-  // and it reports real OrtEpDevices, so it needs no entry in the
-  // "registered but reports no device" fallback below.
   static const std::set<std::string> supported_eps = {
-      "CPU",     "DirectML", "OpenVINO",      "QNN",
-      "VitisAI", "RyzenAI",  "NvTensorRtRtx", "AMDGPUExecutionProvider",
-#if MLPERF_WINDOWSML_ENABLE_MIGRAPHX
-      "MIGraphXExecutionProvider",
-#endif
-  };
+      "CPU", "DirectML", "OpenVINO", "QNN", "RyzenAI", "NvTensorRtRtx",
+      "AMDGPU"};
 
   std::vector<Ort::ConstEpDevice> ep_devices = env.GetEpDevices();
+  logger_(cil::LogLevel::kInfo,
+          "MLPERF_WINML_ENUM devices=" + std::to_string(ep_devices.size()) +
+              " requested_ep=" + device_ep + " requested_type=" + device_type_ +
+              " requested_vendor=" + device_vendor);
 
   std::unordered_map<std::string, std::vector<Ort::ConstEpDevice>>
       ep_device_map;
@@ -866,7 +978,8 @@ void BaseInference::DetectWindowsMLDevices(
     std::string type;
     std::string perf;
     uint32_t id;
-    uint32_t vendor_id;
+    Ort::ConstEpDevice ort_device{nullptr};
+    uint32_t vendor_id = 0;
   };
 
   std::vector<DirectMLDevice> directml_devices;
@@ -883,6 +996,13 @@ void BaseInference::DetectWindowsMLDevices(
                           device.Device().Type() < device_types.size()
                       ? device_types[device.Device().Type()]
                       : "Unknown";
+      const auto log_decision = [&](const char* decision) {
+        std::ostringstream record;
+        record << "MLPERF_WINML_DEVICE ep=" << device.EpName() << " type=" << type
+               << " vendor_id=0x" << std::hex << device.Device().VendorId()
+               << " decision=" << decision;
+        logger_(cil::LogLevel::kInfo, record.str());
+      };
 
       LOGGER_(cil::LogLevel::kInfo,
               " | Vendor: " + std::string(device.EpVendor()) +
@@ -899,17 +1019,28 @@ void BaseInference::DetectWindowsMLDevices(
 #endif
 
       if (type == "unknown" ||
-          !device_type_.empty() && (type.empty() || type != device_type_))
+          !device_type_.empty() && (type.empty() || type != device_type_)) {
+        log_decision("reject_type");
         continue;
+      }
 
-      const bool direct_amd_gpu =
-          direct_ep_registration_ && (ep == "AMDGPUExecutionProvider" ||
-                                      ep == "MIGraphXExecutionProvider");
-      if (!supported_eps.contains(ep) && !direct_amd_gpu) continue;
+      if (!supported_eps.contains(ep)) {
+        log_decision("unsupported_ep");
+        continue;
+      }
+      // An explicitly requested direct GPU payload must never expose CPU or
+      // unrelated registered providers as candidates for inference.
+      if (direct_ep_registration_ && ep != "AMDGPU") {
+        log_decision("reject_direct_ep");
+        continue;
+      }
 
-      if (direct_ep_registration_ && !direct_amd_gpu) continue;
-
-      if (!device_ep.empty() && device_ep != LowerCase(ep)) continue;
+      if (!device_ep.empty() &&
+          device_ep != cil::IHV::CanonicalWindowsMLProviderName(ep)) {
+        log_decision("reject_ep");
+        continue;
+      }
+      log_decision("candidate");
 
       if (ep == "DirectML") {
         try {
@@ -922,6 +1053,7 @@ void BaseInference::DetectWindowsMLDevices(
           directml_device.perf = std::stoi(perf);
           directml_device.type = type;
           directml_device.id = device.Device().DeviceId();
+          directml_device.ort_device = device;
           directml_device.vendor_id = device.Device().VendorId();
 
           directml_devices.emplace_back(directml_device);
@@ -943,7 +1075,7 @@ void BaseInference::DetectWindowsMLDevices(
             device.Device().Metadata().GetKeyValuePairs().contains("Discrete")
                 ? std::optional<bool>{std::string{device.Device().Metadata().GetValue(
                                           "Discrete")} == "1"}
-                : std::nullopt, device.Device().VendorId()});
+                : std::nullopt, device, device.Device().VendorId()});
       }
     }
   }
@@ -965,24 +1097,27 @@ void BaseInference::DetectWindowsMLDevices(
 
     if (it != winml_devices.end()) continue;
 
-    if (!device_ep.empty() && device_ep != LowerCase(ep)) continue;
+    if (!device_ep.empty() &&
+        device_ep != cil::IHV::CanonicalWindowsMLProviderName(ep))
+      continue;
 
     if (ep == "NvTensorRtRtx") {
       if (device_type_.empty() || device_type_ == "GPU")
-        winml_devices.emplace_back(WinMLDevice{ep, "GPU", "Nvidia", 1, "", std::nullopt, std::nullopt, 0x10de});
+        winml_devices.emplace_back(WinMLDevice{ep, "GPU", "Nvidia", 1, "", std::nullopt, std::nullopt, std::nullopt, 0x10de});
     } else if (ep == "OpenVINO") {
       if (device_type_.empty() || device_type_ == "NPU")
-        winml_devices.emplace_back(WinMLDevice{ep, "NPU", "Intel", 0, "", std::nullopt, std::nullopt, 0x8086});
+        winml_devices.emplace_back(WinMLDevice{ep, "NPU", "Intel", 0, "", std::nullopt, std::nullopt, std::nullopt, 0x8086});
       if (device_type_.empty() || device_type_ == "GPU")
-        winml_devices.emplace_back(WinMLDevice{ep, "GPU", "Intel", 1, "", std::nullopt, std::nullopt, 0x8086});
+        winml_devices.emplace_back(WinMLDevice{ep, "GPU", "Intel", 1, "", std::nullopt, std::nullopt, std::nullopt, 0x8086});
     } else if (ep == "QNN") {
       if (device_type_.empty() || device_type_ == "NPU")
-        winml_devices.emplace_back(WinMLDevice{ep, "NPU", "Qualcomm", 0, "", std::nullopt, std::nullopt, 0x17cb});
+        winml_devices.emplace_back(WinMLDevice{ep, "NPU", "Qualcomm", 0, "", std::nullopt, std::nullopt, std::nullopt, 0x17cb});
       if (device_type_.empty() || device_type_ == "GPU")
-        winml_devices.emplace_back(WinMLDevice{ep, "GPU", "Qualcomm", 1, "", std::nullopt, std::nullopt, 0x17cb});
+        winml_devices.emplace_back(WinMLDevice{ep, "GPU", "Qualcomm", 1, "", std::nullopt, std::nullopt, std::nullopt, 0x17cb});
     } else if (ep == "RyzenAI") {
-      if (device_type_.empty() || device_type_ == "NPU")
-        winml_devices.emplace_back(WinMLDevice{ep, "NPU", "AMD", 0, "", std::nullopt, std::nullopt, 0x1002});
+      if (device_type_.empty() || device_type_ == "NPU") {
+        winml_devices.emplace_back(WinMLDevice{ep, "NPU", "AMD", 0, "", std::nullopt, std::nullopt, std::nullopt, 0x1002});
+      }
     }
   }
 
@@ -993,17 +1128,10 @@ void BaseInference::DetectWindowsMLDevices(
             });
 
   for (const auto& dml_device : directml_devices) {
-    winml_devices.emplace_back(WinMLDevice{"DirectML", dml_device.type,
-                                           dml_device.name, dml_device.id, "",
-                                           std::nullopt, std::nullopt,
-                                           dml_device.vendor_id});
-  }
-
-  for (const auto& device : winml_devices) {
-    std::ostringstream identity;
-    identity << "WindowsML device: EP=" << device.ep << " name='" << device.name
-             << "' vendor_id=0x" << std::hex << device.vendor_id;
-    logger_(cil::LogLevel::kInfo, identity.str());
+    auto& device = winml_devices.emplace_back(WinMLDevice{"DirectML", dml_device.type,
+                                           dml_device.name, dml_device.id});
+    device.ort_device = dml_device.ort_device;
+    device.vendor_id = dml_device.vendor_id;
   }
 
   // Remove duplicates
@@ -1023,8 +1151,16 @@ void BaseInference::DetectWindowsMLDevices(
   if (!winml_devices.empty() && !device_vendor.empty()) {
     winml_devices.erase(
         std::remove_if(winml_devices.begin(), winml_devices.end(),
-                       [&device_vendor](const WinMLDevice& device) {
-                         return !MatchesVendorId(device_vendor, device.vendor_id);
+                       [this, &device_vendor](const WinMLDevice& device) {
+                         const bool rejected = !MatchesVendorId(device_vendor, device.vendor_id);
+                         if (rejected) {
+                           std::ostringstream record;
+                           record << "MLPERF_WINML_DEVICE ep=" << device.ep << " type=" << device.type
+                                  << " vendor_id=0x" << std::hex << device.vendor_id
+                                  << " decision=reject_vendor";
+                           logger_(cil::LogLevel::kInfo, record.str());
+                         }
+                         return rejected;
                        }),
         winml_devices.end());
   }
@@ -1079,6 +1215,11 @@ void BaseInference::DetectWindowsMLDevices(
   // Log final device ids
   LOGGER_(cil::LogLevel::kInfo, "Available devices:");
   for (const auto& device : winml_devices) {
+    if (direct_ep_registration_ && device.ort_device.has_value()) {
+      logger_(cil::LogLevel::kInfo,
+              "WindowsML device: EP=" + std::string(device.ort_device->EpName()) +
+                  " | Type=" + device.type + " | VendorId=" + std::to_string(device.vendor_id));
+    }
     LOGGER_(cil::LogLevel::kInfo, "   " + device.ep + " | " + device.type +
                                       " | " + device.name +
                                       " | ID: " + std::to_string(device.id));
@@ -1145,25 +1286,15 @@ void BaseInference::AssignModelForDevices() {
                                                                        : "CPU";
                 available_providers.insert("QNN");
                 execution_providers.insert("QNN");
-              } else if (option.contains("VitisAI")) {
-                available_providers.insert("VitisAI");
-                execution_providers.insert("VitisAI");
               } else if (option.contains("RyzenAI")) {
                 available_providers.insert("RyzenAI");
                 execution_providers.insert("RyzenAI");
               } else if (option.contains("NvTensorRtRtx")) {
                 available_providers.insert("NvTensorRtRtx");
                 execution_providers.insert("NvTensorRtRtx");
-              } else if (option.contains("AMDGPUExecutionProvider") ||
-                         option.contains("MIGraphXExecutionProvider")) {
-                // The AMD GPU package publishes one plugin under two catalog
-                // names, and models in the wild use either. Claim both so the
-                // model matches whichever name the device was enumerated with.
-                for (const char* ep :
-                     {"AMDGPUExecutionProvider", "MIGraphXExecutionProvider"}) {
-                  available_providers.insert(ep);
-                  execution_providers.insert(ep);
-                }
+              } else if (amdgpu::IsRuntimeProviderOption(option)) {
+                available_providers.insert("AMDGPU");
+                execution_providers.insert("AMDGPU");
               }
             }
           }

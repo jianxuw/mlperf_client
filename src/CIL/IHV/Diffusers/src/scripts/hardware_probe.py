@@ -17,6 +17,10 @@ def enumerate_devices(backend: str) -> list[dict]:
         return _enumerate_mps()
     if backend == "RYZENAI":
         return _enumerate_ryzenai()
+    if backend == "AMDGPU":
+        # EP library identity arrives with LoadModel, after harness enumeration.
+        # This is an unverified selection slot; load must validate the real EP.
+        return [{"device_id": 0, "device_name": "AMD GPU (ORT HIP; validated at model load)"}]
     raise ValueError(
         f"unsupported backend {backend!r}; choose CUDA, MPS or RYZENAI")
 

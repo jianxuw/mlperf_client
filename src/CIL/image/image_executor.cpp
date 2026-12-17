@@ -1,9 +1,12 @@
 #include "image_executor.h"
+#include "image_model_path.h"
 
 #include <log4cxx/logger.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <system_error>
 
 #include "executor_logger.h"
 #include "json_schema.h"
@@ -25,9 +28,10 @@ ImageExecutor::ImageExecutor(
     std::shared_ptr<ScenarioDataProvider> data_provider,
     const std::string& library_path, const std::string& ep_name,
     const nlohmann::json& ep_config, int iterations, int iterations_warmup,
-    double inference_delay, bool skip_failed_prompts)
+    double inference_delay, bool skip_failed_prompts,
+    const std::vector<std::string>& optimizations)
     : ExecutorBase(ep_name, ep_config, iterations, iterations_warmup,
-                   inference_delay, library_path),
+                   inference_delay, library_path, optimizations),
       model_path_(model_path),
       input_paths_(data_provider->GetInputPaths()),
       data_provider_(data_provider),
@@ -41,15 +45,23 @@ ImageExecutor::ImageExecutor(
   image_io_ = std::make_unique<tools::ImageIO>(imageio_error);
   if (!imageio_error.empty()) {
     LOG4CXX_ERROR(executor_logger_, "imageio: " << imageio_error);
+    image_io_.reset();
   }
   benchmark_result_.scenario_name = scenario_name;
   benchmark_result_.model_base_name = model_base_name;
 
   model_path_ = utils::NormalizePath(model_path_);
 
-  if (!fs::is_regular_file(model_path_)) {
+  // Keep failure results well formed even when package validation returns early.
+  benchmark_result_.execution_provider_name = ep_name;
+  benchmark_result_.ep_configuration = ep_config;
+  benchmark_result_.iterations = iterations;
+  benchmark_result_.benchmark_success = false;
+  benchmark_result_.duration = 0.0;
+  const std::string backend = ep_config.is_object() ? ep_config.value("backend", "") : "";
+  if (!IsSupportedImageModelPath(model_path_, ep_name, backend)) {
     benchmark_result_.error_message =
-        "Model path is not a file: " + model_path_;
+        "Model path is neither a model file nor a complete AMDGPU FLUX package: " + model_path_;
     status_ = Status::kFailed;
     return;
   }
@@ -59,12 +71,6 @@ ImageExecutor::ImageExecutor(
   for (const auto& path : input_paths_)
     benchmark_result_.data_file_names.push_back(
         utils::GetFileNameFromPath(path));
-
-  benchmark_result_.execution_provider_name = ep_name;
-  benchmark_result_.ep_configuration = ep_config;
-  benchmark_result_.iterations = iterations;
-  benchmark_result_.benchmark_success = false;
-  benchmark_result_.duration = 0.0;
 
   if (const std::string canonical =
           ExecutorLogger::ResolveCanonicalScenarioName(scenario_name);
@@ -158,6 +164,10 @@ bool ImageExecutor::Run() {
   } else {
     RunScenario(ep, ep_settings_);
   }
+  if (status_ == Status::kCanceled && saves_.queue) {
+    for (size_t job_index : saves_.queue->DiscardPending()) EraseSave(job_index);
+  }
+  FlushImageSaves();
 
   if (status_ == Status::kCanceled)
     benchmark_result_.error_message = "Run was cancelled";
@@ -198,19 +208,61 @@ std::string ImageExecutor::GetDescription() {
 
 bool ImageExecutor::SaveImageOrFail(const std::string& filename,
                                     const uint8_t* pixel_data, uint32_t width,
-                                    uint32_t height) {
+                                    uint32_t height, const std::string& prompt,
+                                    const std::string& category) {
   if (!image_io_) {
     LOG4CXX_ERROR(executor_logger_, "imageio not loaded");
     return false;
   }
+  if (!saves_.queue) saves_.queue = std::make_unique<ImageSaveQueue>(*image_io_, 8);
   const fs::path out_path = output_dir_ / filename;
-  if (image_io_->SavePNG(out_path.string(), pixel_data, width, height)) {
-    benchmark_result_.output_image_paths.push_back(out_path.string());
-    LOG4CXX_INFO(executor_logger_, "Saved image: " + out_path.string());
-    return true;
+  saves_.job_indices.push_back(
+      saves_.queue->Enqueue(out_path.string(), pixel_data, width, height));
+  ++saves_.enqueued;
+  auto& r = benchmark_result_;
+  r.output_image_paths.push_back(out_path.string());
+  r.input_prompts.push_back(prompt);
+  r.input_categories.push_back(category);
+  r.input_history.emplace_back();
+  return true;
+}
+
+void ImageExecutor::EraseSave(size_t job_index) {
+  auto it = std::find(saves_.job_indices.begin(), saves_.job_indices.end(),
+                      job_index);
+  if (it == saves_.job_indices.end()) return;
+  const auto i = it - saves_.job_indices.begin();
+  auto& r = benchmark_result_;
+  saves_.job_indices.erase(it);
+  r.output_image_paths.erase(r.output_image_paths.begin() + i);
+  r.input_prompts.erase(r.input_prompts.begin() + i);
+  r.input_categories.erase(r.input_categories.begin() + i);
+  r.input_history.erase(r.input_history.begin() + i);
+}
+
+void ImageExecutor::RetractImageSaves(size_t mark) {
+  if (!saves_.queue) return;
+  for (const auto& f : saves_.queue->Flush()) {
+    LOG4CXX_ERROR(executor_logger_,
+                  "Failed to save image " << f.path << ": " << f.reason);
+    EraseSave(f.index);
   }
-  LOG4CXX_WARN(executor_logger_, "Failed to save image: " + out_path.string());
-  return false;
+  while (!saves_.job_indices.empty() && saves_.job_indices.back() >= mark) {
+    std::error_code ec;
+    fs::remove(benchmark_result_.output_image_paths.back(), ec);
+    EraseSave(saves_.job_indices.back());
+  }
+}
+
+void ImageExecutor::FlushImageSaves() {
+  if (!saves_.queue) return;
+  for (const auto& f : saves_.queue->Flush()) {
+    LOG4CXX_ERROR(executor_logger_,
+                  "Failed to save image " << f.path << ": " << f.reason);
+    EraseSave(f.index);
+  }
+  for (const auto& path : benchmark_result_.output_image_paths)
+    LOG4CXX_INFO(executor_logger_, "Saved image: " << path);
 }
 
 }  // namespace infer
