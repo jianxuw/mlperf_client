@@ -960,6 +960,10 @@ void BaseInference::DetectWindowsMLDevices(
       "AMDGPU"};
 
   std::vector<Ort::ConstEpDevice> ep_devices = env.GetEpDevices();
+  logger_(cil::LogLevel::kInfo,
+          "MLPERF_WINML_ENUM devices=" + std::to_string(ep_devices.size()) +
+              " requested_ep=" + device_ep + " requested_type=" + device_type_ +
+              " requested_vendor=" + device_vendor);
 
   std::unordered_map<std::string, std::vector<Ort::ConstEpDevice>>
       ep_device_map;
@@ -992,6 +996,13 @@ void BaseInference::DetectWindowsMLDevices(
                           device.Device().Type() < device_types.size()
                       ? device_types[device.Device().Type()]
                       : "Unknown";
+      const auto log_decision = [&](const char* decision) {
+        std::ostringstream record;
+        record << "MLPERF_WINML_DEVICE ep=" << device.EpName() << " type=" << type
+               << " vendor_id=0x" << std::hex << device.Device().VendorId()
+               << " decision=" << decision;
+        logger_(cil::LogLevel::kInfo, record.str());
+      };
 
       LOGGER_(cil::LogLevel::kInfo,
               " | Vendor: " + std::string(device.EpVendor()) +
@@ -1008,14 +1019,28 @@ void BaseInference::DetectWindowsMLDevices(
 #endif
 
       if (type == "unknown" ||
-          !device_type_.empty() && (type.empty() || type != device_type_))
+          !device_type_.empty() && (type.empty() || type != device_type_)) {
+        log_decision("reject_type");
         continue;
+      }
 
-      if (!supported_eps.contains(ep)) continue;
+      if (!supported_eps.contains(ep)) {
+        log_decision("unsupported_ep");
+        continue;
+      }
+      // An explicitly requested direct GPU payload must never expose CPU or
+      // unrelated registered providers as candidates for inference.
+      if (direct_ep_registration_ && ep != "AMDGPU") {
+        log_decision("reject_direct_ep");
+        continue;
+      }
 
       if (!device_ep.empty() &&
-          device_ep != cil::IHV::CanonicalWindowsMLProviderName(ep))
+          device_ep != cil::IHV::CanonicalWindowsMLProviderName(ep)) {
+        log_decision("reject_ep");
         continue;
+      }
+      log_decision("candidate");
 
       if (ep == "DirectML") {
         try {
@@ -1126,8 +1151,16 @@ void BaseInference::DetectWindowsMLDevices(
   if (!winml_devices.empty() && !device_vendor.empty()) {
     winml_devices.erase(
         std::remove_if(winml_devices.begin(), winml_devices.end(),
-                       [&device_vendor](const WinMLDevice& device) {
-                         return !MatchesVendorId(device_vendor, device.vendor_id);
+                       [this, &device_vendor](const WinMLDevice& device) {
+                         const bool rejected = !MatchesVendorId(device_vendor, device.vendor_id);
+                         if (rejected) {
+                           std::ostringstream record;
+                           record << "MLPERF_WINML_DEVICE ep=" << device.ep << " type=" << device.type
+                                  << " vendor_id=0x" << std::hex << device.vendor_id
+                                  << " decision=reject_vendor";
+                           logger_(cil::LogLevel::kInfo, record.str());
+                         }
+                         return rejected;
                        }),
         winml_devices.end());
   }
